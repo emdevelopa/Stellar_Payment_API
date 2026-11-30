@@ -2,6 +2,7 @@
 
 import { useEffect, useId, useState } from "react";
 import { useTranslations } from "next-intl";
+import { toast } from "sonner";
 import { useWallet } from "@/lib/wallet-context";
 import { connectWalletConnect } from "@/lib/wallet-walletconnect";
 import LazyQRCodeSVG from "./LazyQRCodeSVG";
@@ -12,7 +13,49 @@ interface WalletSelectorProps {
   onConnected: () => void;
 }
 
-// Freighter icon SVG
+/**
+ * Inline multi-wallet connection panel (Freighter, xBull, Albedo, WalletConnect).
+ *
+ * Checkout and payment detail render this in place of a separate dialog, so it
+ * stays in the page tab order instead of trapping focus. Connection failures are
+ * mapped to localized copy — raw wallet errors and pairing URIs are never shown
+ * as text. A dropped network rolls the in-progress choice back and shows a
+ * localized toast; the toast never includes the raw error.
+ */
+export const WALLET_NETWORK_TOAST_ID = "wallet-selector-network-failure";
+
+const NETWORK_FAILURE =
+  /failed to fetch|fetch failed|network ?error|network ?request|network ?failure|socket|timeout|timed out|econn|enotfound|eai_again|\boffline\b|\bdns\b|net::|load failed|err_network|err_internet_disconnected|gateway timeout|bad gateway/;
+
+function isRejection(message: string): boolean {
+  return (
+    message.includes("4001") ||
+    message.includes("reject") ||
+    message.includes("declin") ||
+    message.includes("denied") ||
+    message.includes("canceled") ||
+    message.includes("cancelled")
+  );
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err ?? "");
+}
+
+/** Transport failures only. A user cancellation is never reported as a network failure. */
+export function isWalletNetworkFailure(err: unknown): boolean {
+  const normalized = errorText(err).toLowerCase();
+  if (isRejection(normalized)) return false;
+  return NETWORK_FAILURE.test(normalized);
+}
+
+const SUBTITLE_KEYS: Record<string, string> = {
+  freighter: "subtitleFreighter",
+  xbull: "subtitleXbull",
+  albedo: "subtitleAlbedo",
+  walletconnect: "subtitleWalletConnect",
+};
+
 function FreighterIcon() {
   return (
     <svg viewBox="0 0 32 32" className="h-5 w-5" fill="none" aria-hidden="true" focusable="false">
@@ -24,6 +67,32 @@ function FreighterIcon() {
         strokeLinecap="round"
         strokeLinejoin="round"
       />
+    </svg>
+  );
+}
+
+function XBullIcon() {
+  return (
+    <svg viewBox="0 0 32 32" className="h-5 w-5" fill="none" aria-hidden="true" focusable="false">
+      <rect width="32" height="32" rx="8" fill="#F5A623" />
+      <path
+        d="M9 22 L16 8 L23 22"
+        stroke="#0A0A0A"
+        strokeWidth="2.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path d="M12.2 16.5h7.6" stroke="#0A0A0A" strokeWidth="2.5" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function AlbedoIcon() {
+  return (
+    <svg viewBox="0 0 32 32" className="h-5 w-5" fill="none" aria-hidden="true" focusable="false">
+      <rect width="32" height="32" rx="8" fill="#111827" />
+      <circle cx="16" cy="16" r="6.5" stroke="white" strokeWidth="2" />
+      <circle cx="16" cy="16" r="2" fill="white" />
     </svg>
   );
 }
@@ -40,15 +109,64 @@ function WalletConnectIcon() {
   );
 }
 
-const ICONS: Record<string, React.ReactNode> = {
+const ICONS: Record<string, ReactNode> = {
   freighter: <FreighterIcon />,
+  xbull: <XBullIcon />,
+  albedo: <AlbedoIcon />,
   walletconnect: <WalletConnectIcon />,
 };
 
-const SUBTITLES: Record<string, string> = {
-  freighter: "Browser extension wallet",
-  walletconnect: "Mobile & desktop wallets",
-};
+function GenericWalletIcon() {
+  return (
+    <svg
+      className="h-5 w-5 text-slate-500"
+      fill="none"
+      stroke="currentColor"
+      viewBox="0 0 24 24"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <path
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        strokeWidth={2}
+        d="M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 003-3V8a3 3 0 00-3-3H6a3 3 0 00-3 3v8a3 3 0 003 3z"
+      />
+    </svg>
+  );
+}
+
+function ConnectingSpinner() {
+  return (
+    <svg
+      className="h-4 w-4 shrink-0 animate-spin text-[var(--pluto-500)] motion-reduce:animate-none"
+      viewBox="0 0 24 24"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" />
+      <path
+        className="opacity-75"
+        fill="currentColor"
+        d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"
+      />
+    </svg>
+  );
+}
+
+function useCompactViewport() {
+  const [compact, setCompact] = useState(false);
+
+  useEffect(() => {
+    const query = window.matchMedia("(max-width: 639px)");
+    const update = () => setCompact(query.matches);
+    update();
+    query.addEventListener?.("change", update);
+    return () => query.removeEventListener?.("change", update);
+  }, []);
+
+  return compact;
+}
 
 export default function WalletSelector({
   networkPassphrase,
@@ -56,10 +174,18 @@ export default function WalletSelector({
 }: WalletSelectorProps) {
   const t = useTranslations("walletSelector");
   const { providers, activeProvider, selectProvider } = useWallet();
+  // Stable ids: checkout mounts one panel, and snapshot output stays deterministic.
+  const headingId = "wallet-selector-title";
+  const descriptionId = "wallet-selector-description";
+  const listRef = useRef<HTMLUListElement>(null);
+  const mountedRef = useRef(true);
+  const connectingRef = useRef<string | null>(null);
+  const compact = useCompactViewport();
 
-  // Track which wallets are installed (not just allowed)
   const [installed, setInstalled] = useState<Record<string, boolean>>({});
   const [connecting, setConnecting] = useState<string | null>(null);
+  const [optimisticId, setOptimisticId] = useState<string | null>(null);
+  const [rolledBackId, setRolledBackId] = useState<string | null>(null);
   const [wcUri, setWcUri] = useState<string | null>(null);
   const [wcError, setWcError] = useState<string | null>(null);
   const [connectError, setConnectError] = useState<string | null>(null);
@@ -68,14 +194,27 @@ export default function WalletSelector({
   const optionIdPrefix = useId();
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
     let cancelled = false;
     Promise.all(
-      providers.map(async (p) => {
-        const ok = await p.isAvailable();
-        return [p.id, ok] as const;
+      providers.map(async (provider) => {
+        try {
+          const ok = await provider.isAvailable();
+          return [provider.id, ok] as const;
+        } catch {
+          return [provider.id, false] as const;
+        }
       }),
     ).then((entries) => {
-      if (!cancelled) setInstalled(Object.fromEntries(entries));
+      if (!cancelled && mountedRef.current) {
+        setInstalled(Object.fromEntries(entries));
+      }
     });
     return () => {
       cancelled = true;
@@ -124,52 +263,92 @@ export default function WalletSelector({
       return t("noAccountFound");
     }
 
-    return id === "walletconnect"
-      ? t("walletConnectFailed")
-      : t("connectionFailed");
+    return id === "walletconnect" ? t("walletConnectFailed") : t("connectionFailed");
+  }
+
+  function statusCopy(id: string, isWalletConnect: boolean, isInstalled: boolean, isChecking: boolean) {
+    if (rolledBackId === id) return t("reverted");
+    if (isChecking) return t("checkingAvailability");
+    if (!isInstalled) return isWalletConnect ? t("noProjectId") : t("notInstalled");
+    const subtitleKey = SUBTITLE_KEYS[id];
+    return subtitleKey ? t(subtitleKey) : t("tapToConnect");
+  }
+
+  function publishError(id: string, message: string) {
+    if (id === "walletconnect") {
+      setWcError(message);
+      setConnectError(null);
+      setWcUri(null);
+      return;
+    }
+    setConnectError(message);
+    setWcError(null);
   }
 
   async function handleSelect(id: string) {
+    if (!mountedRef.current || connectingRef.current) return;
+    if (installed[id] !== true) return;
+
+    connectingRef.current = id;
+    toast.dismiss(WALLET_NETWORK_TOAST_ID);
     setConnectError(null);
     setWcError(null);
     setWcUri(null);
+    setRolledBackId(null);
+    setOptimisticId(id);
     setConnecting(id);
 
     try {
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        await Promise.resolve();
+        throw new Error("offline");
+      }
+
       if (id === "walletconnect") {
-        setWcError(null);
         const { uri, approval } = await connectWalletConnect(networkPassphrase);
+        if (!mountedRef.current) return;
         setWcUri(uri);
         await approval;
+        if (!mountedRef.current) return;
         setWcUri(null);
+        setRolledBackId(null);
         selectProvider("walletconnect");
         onConnected();
         return;
       }
 
-      // For Freighter — call getPublicKey directly which triggers requestAccess popup
-      if (id === "freighter") {
-        const provider = providers.find((p) => p.id === "freighter");
-        if (!provider) throw new Error("Freighter provider not found");
-        // This triggers the Freighter popup
-        await provider.getPublicKey();
-        selectProvider(id);
-        onConnected();
-        return;
-      }
-
+      const provider = providers.find((candidate) => candidate.id === id);
+      if (!provider) throw new Error("Wallet provider not found");
+      await provider.getPublicKey();
+      if (!mountedRef.current) return;
+      setRolledBackId(null);
       selectProvider(id);
       onConnected();
     } catch (err) {
-      const msg = getFriendlyErrorMessage(id, err);
-      if (id === "walletconnect") {
-        setWcError(msg);
+      if (!mountedRef.current) return;
+      if (isWalletNetworkFailure(err)) {
+        setOptimisticId((current) => (current === id ? null : current));
+        setConnecting((current) => (current === id ? null : current));
         setWcUri(null);
-      } else {
-        setConnectError(msg);
+        setRolledBackId(id);
+        const message = t("networkFailure");
+        publishError(id, message);
+        toast.error(message, {
+          id: WALLET_NETWORK_TOAST_ID,
+          description: t("networkFailureHint"),
+        });
+        return;
       }
+
+      setOptimisticId((current) => (current === id ? null : current));
+      setRolledBackId(null);
+      publishError(id, getFriendlyErrorMessage(id, err));
     } finally {
-      setConnecting(null);
+      connectingRef.current = null;
+      if (mountedRef.current) {
+        setConnecting((current) => (current === id ? null : current));
+        setOptimisticId((current) => (current === id ? null : current));
+      }
     }
   }
 
@@ -181,7 +360,14 @@ export default function WalletSelector({
     : "";
 
   return (
-    <div className="flex flex-col gap-4">
+    <section
+      aria-labelledby={headingId}
+      aria-describedby={descriptionId}
+      aria-busy={connecting !== null ? true : undefined}
+      data-testid="wallet-selector"
+      data-viewport={compact ? "compact" : "regular"}
+      className="flex w-full max-w-full flex-col gap-4"
+    >
       <div>
         <p id={headingId} className="text-sm font-bold text-[#0A0A0A]">{t("chooseWallet")}</p>
         <p id={descriptionId} className="mt-0.5 text-xs text-[#6B6B6B]">{t("description")}</p>
@@ -220,19 +406,14 @@ export default function WalletSelector({
               <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[#E8E8E8] bg-[#F9F9F9] transition-colors duration-200 group-hover:border-[var(--pluto-200)] group-hover:bg-[var(--pluto-50)]">
                 {ICONS[p.id] ?? (
                   <svg
-                    className="h-5 w-5 text-slate-500"
+                    className="h-4 w-4 shrink-0 text-[#C0C0C0] transition-colors duration-200 group-hover:text-[var(--pluto-500)] motion-reduce:transition-none"
                     fill="none"
                     stroke="currentColor"
                     viewBox="0 0 24 24"
                     aria-hidden="true"
                     focusable="false"
                   >
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth={2}
-                      d="M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 003-3V8a3 3 0 00-3-3H6a3 3 0 00-3 3v8a3 3 0 003 3z"
-                    />
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
                   </svg>
                 )}
               </div>
@@ -298,7 +479,7 @@ export default function WalletSelector({
             </button>
           );
         })}
-      </div>
+      </ul>
 
       {/* Tells screen reader users that a connection is in progress; the buttons'
           visible spinner is hidden from them. */}
@@ -313,36 +494,35 @@ export default function WalletSelector({
           role="group"
           aria-label={t("scanTitle")}
         >
-          <p className="text-xs font-bold uppercase tracking-widest text-[#6B6B6B]">
+          <p className="text-center text-xs font-bold uppercase tracking-widest text-[#6B6B6B]">
             {t("scanTitle")}
           </p>
           <div className="rounded-xl bg-white p-3 shadow-[0_4px_20px_rgba(0,0,0,0.05)] border border-[#E8E8E8]">
             <LazyQRCodeSVG
               value={wcUri}
-              size={200}
+              size={qrSize}
               level="M"
               fgColor="#0A0A0A"
               bgColor="#ffffff"
               title={t("scanTitle")}
             />
           </div>
-          <p className="text-center text-[10px] text-[#6B6B6B] font-medium">
+          <p className="max-w-xs text-center text-xs font-medium leading-relaxed text-[#6B6B6B]">
             {t("scanDescription")}
           </p>
         </div>
       )}
 
-      {(wcError || connectError) && (
+      {errorMessage && (
         <div
-          className="rounded-xl border border-red-500/30 bg-red-500/10 p-3 text-center text-sm text-red-400"
+          className="rounded-xl border border-red-200 bg-red-50 p-3 text-center text-sm font-medium leading-relaxed text-red-800"
           role="alert"
         >
-          {wcError || connectError}
+          {errorMessage}
         </div>
       )}
 
-      {/* Freighter install prompt */}
-      {!installed["freighter"] && (
+      {installed.freighter === false && (
         <a
           href="https://freighter.app"
           target="_blank"
@@ -353,6 +533,6 @@ export default function WalletSelector({
           <span className="sr-only">(opens in a new tab)</span>
         </a>
       )}
-    </div>
+    </section>
   );
 }

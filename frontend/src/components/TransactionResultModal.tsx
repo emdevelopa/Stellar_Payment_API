@@ -1,14 +1,40 @@
 "use client";
 
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+/**
+ * TransactionResultModal — real-time payment confirmation.
+ *
+ * Responsive layout (Drips Wave / Pluto):
+ * - Below the `sm` breakpoint (640px) the dialog is a bottom drawer: full
+ *   width, rounded top, drag handle, and safe-area padding.
+ * - From `sm` up it is the centered confirmation dialog.
+ *
+ * Touch (drawer and touch devices):
+ * - A downward swipe of at least 100px, or a fast downward flick, dismisses
+ *   the sheet. The sheet follows the finger and snaps back otherwise.
+ * - A drag that starts inside the scrollable body is ignored unless that
+ *   body is already scrolled to the top, so reading the hash is not hijacked.
+ *
+ * Every gesture has a non-gesture control (WCAG 2.5.1 and 2.1.2): Close,
+ * Done, the backdrop, and Escape. Focus moves into the dialog, Tab wraps
+ * inside it, and focus returns to the trigger on close (WCAG 2.4.3).
+ * Body scroll is locked while the dialog is open.
+ *
+ * The Stellar Expert link is built on a fixed https origin. The transaction
+ * hash is a single percent-encoded path segment, so a crafted hash cannot
+ * change the host or the scheme.
+ */
+
+import { memo, useCallback, useEffect, useId, useRef, useState } from "react";
 import dynamic from "next/dynamic";
-import { motion, AnimatePresence } from "framer-motion";
 import { CheckIcon, ClipboardIcon, XMarkIcon } from "@heroicons/react/24/outline";
 import { toast } from "sonner";
 import { useFocusTrap } from "@/hooks/useFocusTrap";
 
-// How long the optimistic "copied" confirmation stays visible after a successful copy.
+/** How long the optimistic "copied" confirmation stays visible. */
 const COPIED_RESET_MS = 2000;
+
+const FOCUSABLE =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 export interface TransactionResultModalProps {
   isOpen: boolean;
@@ -17,6 +43,20 @@ export interface TransactionResultModalProps {
   amount: string;
   assetCode: string;
   recipientDisplayName: string;
+}
+
+/** Shorten a hash for display. Short values are shown in full. */
+export function truncateTransactionHash(txHash: string): string {
+  if (txHash.length <= 16) return txHash;
+  return `${txHash.slice(0, 8)}...${txHash.slice(-8)}`;
+}
+
+/**
+ * Explorer URL for a transaction. The origin is fixed; the hash is encoded
+ * so it stays one path segment.
+ */
+export function stellarExpertTxUrl(txHash: string): string {
+  return `https://stellar.expert/explorer/testnet/tx/${encodeURIComponent(txHash)}`;
 }
 
 /**
@@ -53,14 +93,25 @@ export const TransactionResultModal = memo(function TransactionResultModal({
   assetCode,
   recipientDisplayName,
 }: TransactionResultModalProps) {
-  const truncatedHash = useMemo(
-    () => `${txHash.slice(0, 8)}...${txHash.slice(-8)}`,
-    [txHash],
-  );
-  const stellarExpertUrl = useMemo(
-    () => `https://stellar.expert/explorer/testnet/tx/${txHash}`,
-    [txHash],
-  );
+  const titleId = useId();
+  const descriptionId = useId();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const dismiss = useCallback(() => {
+    onCloseRef.current();
+  }, []);
+
+  const { offset, dragging, handlers } = useSwipeToDismiss({
+    onDismiss: dismiss,
+    enabled: isOpen,
+    scrollRef: bodyRef,
+  });
+
+  const truncatedHash = truncateTransactionHash(txHash);
+  const stellarExpertUrl = stellarExpertTxUrl(txHash);
 
   // Focus moves to the dialog when it opens (so a screen reader announces its name and
   // description first), stays inside it while open, closes on Escape from anywhere, and
@@ -93,9 +144,68 @@ export const TransactionResultModal = memo(function TransactionResultModal({
     void triggerCelebrationConfetti();
   }, [isOpen]);
 
+  useEffect(() => {
+    if (!isOpen) {
+      setEntered(false);
+      return;
+    }
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      setEntered(true);
+    }
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (dragging) setEntered(true);
+  }, [dragging]);
+
+  // Focus, scroll lock, Escape, and Tab trap. Depends only on `isOpen` so a
+  // new `onClose` identity from the parent does not steal focus mid-session.
+  useEffect(() => {
+    if (!isOpen) return;
+
+    const previousActiveElement =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const originalOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    dialogRef.current?.focus();
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+      if (event.key !== "Tab" || !dialogRef.current) return;
+
+      const focusable = Array.from(dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE));
+      if (focusable.length === 0) {
+        event.preventDefault();
+        dialogRef.current.focus();
+        return;
+      }
+
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+      document.body.style.overflow = originalOverflow;
+      previousActiveElement?.focus();
+    };
+  }, [isOpen]);
+
   const copyToClipboard = async () => {
-    // Only the newest attempt may roll the state back, so a slow failure from an
-    // earlier press cannot undo a later success.
+    // Only the newest attempt may roll the state back, so a slow failure
+    // from an earlier press cannot undo a later success.
     const attempt = ++attemptRef.current;
     if (resetTimerRef.current) clearTimeout(resetTimerRef.current);
     setCopied(true);
@@ -123,29 +233,56 @@ export const TransactionResultModal = memo(function TransactionResultModal({
 
   if (!isOpen) return null;
 
-  return (
-    <AnimatePresence>
-      <div
-        className="fixed inset-0 z-[60] flex items-center justify-center p-4"
-        onKeyDown={(e) => e.key === "Escape" && onClose()}
-      >
-        <motion.div
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          onClick={onClose}
-          className="absolute inset-0 bg-black/60 backdrop-blur-sm"
-        />
+  const panelTransform = offset > 0 ? `translate3d(0, ${offset}px, 0)` : undefined;
 
-        <motion.div
-          initial={{ opacity: 0, scale: 0.95, y: 20 }}
-          animate={{ opacity: 1, scale: 1, y: 0 }}
-          exit={{ opacity: 0, scale: 0.95, y: 20 }}
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="transaction-result-title"
-          className="relative w-full max-w-sm overflow-hidden rounded-3xl border border-white/10 bg-slate-900 p-6 shadow-2xl"
+  return (
+    <div
+      className="fixed inset-0 z-[60] flex items-end justify-center sm:items-center sm:p-4"
+      data-testid="transaction-result-shell"
+    >
+      <div
+        className="absolute inset-0 bg-black/60 backdrop-blur-sm motion-reduce:backdrop-blur-none"
+        style={{ opacity: offset > 0 ? Math.max(0.35, 1 - offset / 400) : undefined }}
+        onClick={dismiss}
+        data-testid="transaction-result-backdrop"
+        aria-hidden="true"
+      />
+
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        aria-describedby={descriptionId}
+        tabIndex={-1}
+        data-testid="transaction-result-drawer"
+        data-dragging={dragging ? "true" : undefined}
+        onAnimationEnd={() => setEntered(true)}
+        {...handlers}
+        style={{ transform: panelTransform }}
+        className={`relative flex max-h-[90dvh] w-full flex-col overflow-hidden rounded-t-3xl border border-b-0 border-white/10 bg-slate-900 pb-[max(env(safe-area-inset-bottom),1rem)] shadow-2xl outline-none motion-reduce:transition-none sm:max-w-sm sm:rounded-3xl sm:border-b sm:pb-0 ${
+          entered || dragging
+            ? ""
+            : "motion-safe:animate-drawer-in sm:motion-safe:animate-dialog-in"
+        } ${
+          dragging
+            ? "will-change-transform"
+            : "transition-transform duration-200 ease-out motion-reduce:transition-none"
+        }`}
+      >
+        <div
+          className="flex shrink-0 touch-none justify-center pb-1 pt-3 sm:hidden"
+          data-testid="transaction-result-drawer-handle"
+          aria-hidden="true"
         >
+          <span
+            className={`h-1.5 w-12 rounded-full transition-colors motion-reduce:transition-none ${
+              dragging ? "bg-mint" : "bg-white/25"
+            }`}
+          />
+        </div>
+
+        <div className="flex shrink-0 justify-end px-3 pt-1 sm:px-4 sm:pt-4">
           <button
             type="button"
             onClick={onClose}

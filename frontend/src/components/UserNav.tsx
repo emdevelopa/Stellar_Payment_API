@@ -33,16 +33,42 @@ export default function UserNav() {
   const logout = useMerchantLogout();
   const router = useRouter();
 
-  const handleLogout = () => {
-    logout();
-    router.push("/login");
-  };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+      previouslyFocused?.focus();
+    };
+  }, [open, isDrawer]);
+
+  // Dropdown only. The drawer uses its backdrop; a document listener would
+  // also see presses inside the portaled sheet and close it immediately.
+  useEffect(() => {
+    if (!open || isDrawer) return;
+
+    const handlePointerDown = (event: MouseEvent) => {
+      if (rootRef.current?.contains(event.target as Node)) return;
+      setOpen(false);
+    };
+
+    document.addEventListener("mousedown", handlePointerDown);
+    return () => document.removeEventListener("mousedown", handlePointerDown);
+  }, [open, isDrawer]);
+
+  useEffect(() => {
+    if (!open || !isDrawer) return;
+
+    const originalOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = originalOverflow;
+    };
+  }, [open, isDrawer]);
 
   if (!merchant) return null;
 
-  const initials = merchant.business_name
-    ? merchant.business_name.split(" ").map(n => n[0]).join("").toUpperCase().slice(0, 2)
-    : merchant.email[0].toUpperCase();
+  const displayName = merchant.business_name.trim() || merchant.email.trim() || t("menuTitle");
+  const email = merchant.email.trim();
+  const initials = accountInitials(merchant.business_name, merchant.email);
 
   // The accessible name contains the text shown on the button, in the same order
   // (WCAG 2.5.3 Label in Name), and says what the button is for.

@@ -688,6 +688,51 @@ export const fraudDetectionCacheSize = new client.Gauge({
   help: "Current number of entries in the fraud detection risk score cache",
 });
 
+// Fraud Detection Engine — alert metrics & health telemetry (#1428)
+export const fraudDetectionAlertsFired = new client.Counter({
+  name: 'fraud_detection_alerts_fired_total',
+  help: 'Total number of fraud alerts fired (high-risk decisions)',
+  labelNames: ['merchant_id', 'risk_level', 'alert_type'],
+  registers: [register],
+});
+
+export const fraudDetectionHealthStatus = new client.Gauge({
+  name: 'fraud_detection_health_status',
+  help: 'Health status of the Fraud Detection Engine (1=healthy, 0=degraded)',
+  labelNames: ['component'],
+  registers: [register],
+});
+
+export const fraudDetectionRuleHits = new client.Counter({
+  name: 'fraud_detection_rule_hits_total',
+  help: 'Number of times each fraud detection rule was triggered',
+  labelNames: ['rule_name', 'merchant_id'],
+  registers: [register],
+});
+
+export const fraudDetectionEngineLatency = new client.Histogram({
+  name: 'fraud_detection_engine_latency_seconds',
+  help: 'Latency of the Fraud Detection Engine evaluation in seconds',
+  labelNames: ['merchant_id', 'risk_level'],
+  buckets: [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0],
+  registers: [register],
+});
+
+export const fraudDetectionCacheHealth = new client.Gauge({
+  name: 'fraud_detection_cache_health',
+  help: 'Cache health metrics for Fraud Detection Engine (size, hit rate)',
+  labelNames: ['metric_type'],
+  registers: [register],
+});
+
+export const fraudDetectionAnomalyScore = new client.Histogram({
+  name: 'fraud_detection_anomaly_score',
+  help: 'Distribution of anomaly scores computed by the Fraud Detection Engine',
+  labelNames: ['merchant_id'],
+  buckets: [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
+  registers: [register],
+});
+
 /**
  * Horizon Client Metrics (Issue #1106, #1108)
  */
@@ -843,6 +888,30 @@ export const horizonClientOperationSuccessRate = new client.Gauge({
   name: "horizon_client_operation_success_rate",
   help: "Success rate of Horizon client operations",
   labelNames: ["operation"],
+});
+
+// Retry Manager alert metrics and health telemetry (Issue #1438)
+export const horizonClientRetryExhausted = new client.Counter({
+  name: "horizon_client_retry_exhausted_total",
+  help: "Horizon client operations that failed after exhausting every retry",
+  labelNames: ["operation", "error_type"],
+});
+
+export const horizonClientConsecutiveFailures = new client.Gauge({
+  name: "horizon_client_consecutive_failures",
+  help: "Consecutive infrastructure failures per Horizon client operation (reset on success)",
+  labelNames: ["operation"],
+});
+
+export const horizonClientLastSuccessTimestamp = new client.Gauge({
+  name: "horizon_client_last_success_timestamp_seconds",
+  help: "Unix timestamp of the last successful Horizon client operation",
+  labelNames: ["operation"],
+});
+
+export const horizonClientHealthState = new client.Gauge({
+  name: "horizon_client_health_state",
+  help: "Horizon client retry manager health (0=healthy, 1=degraded, 2=unhealthy)",
 });
 
 export const paymentMatchingOperations = new client.Counter({
@@ -1035,6 +1104,12 @@ register.registerMetric(fraudDetectionVelocityExceeded);
 register.registerMetric(fraudDetectionGeographicAnomaly);
 register.registerMetric(fraudDetectionMetadataAnomalies);
 register.registerMetric(fraudDetectionCacheSize);
+register.registerMetric(fraudDetectionAlertsFired);
+register.registerMetric(fraudDetectionHealthStatus);
+register.registerMetric(fraudDetectionRuleHits);
+register.registerMetric(fraudDetectionEngineLatency);
+register.registerMetric(fraudDetectionCacheHealth);
+register.registerMetric(fraudDetectionAnomalyScore);
 register.registerMetric(horizonClientOperations);
 register.registerMetric(horizonClientErrors);
 register.registerMetric(horizonClientRetries);
@@ -1060,6 +1135,10 @@ register.registerMetric(horizonClientSerializationErrors);
 register.registerMetric(horizonClientRateLimitWaitTime);
 register.registerMetric(horizonClientThroughput);
 register.registerMetric(horizonClientOperationSuccessRate);
+register.registerMetric(horizonClientRetryExhausted);
+register.registerMetric(horizonClientConsecutiveFailures);
+register.registerMetric(horizonClientLastSuccessTimestamp);
+register.registerMetric(horizonClientHealthState);
 register.registerMetric(paymentMatchingOperations);
 register.registerMetric(paymentMatchingErrors);
 register.registerMetric(signatureVerificationOperations);
@@ -1093,3 +1172,26 @@ export const auditLogQueueWaitDuration = new client.Histogram({
 
 register.registerMetric(auditLogQueueDepth);
 register.registerMetric(auditLogQueueWaitDuration);
+
+// ── Idempotency Key Manager Metrics (Issue #1465) ───────────────────────────
+export const idempotencyRequestsTotal = new client.Counter({
+  name: "idempotency_requests_total",
+  help: "Total number of requests processed by the idempotency middleware",
+  labelNames: ["result"], // acquired, replay, payload_mismatch, in_flight_conflict, bypassed, redis_error
+});
+
+export const idempotencyLockDuration = new client.Histogram({
+  name: "idempotency_lock_duration_seconds",
+  help: "Time a request held the idempotency lock before completing or releasing it",
+  labelNames: ["outcome"], // completed, released, orphaned
+  buckets: [0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60],
+});
+
+export const idempotencyOrphanedCompletionsTotal = new client.Counter({
+  name: "idempotency_orphaned_completions_total",
+  help: "Total number of responses not cached because the idempotency lock was lost mid-flight",
+});
+
+register.registerMetric(idempotencyRequestsTotal);
+register.registerMetric(idempotencyLockDuration);
+register.registerMetric(idempotencyOrphanedCompletionsTotal);

@@ -435,6 +435,9 @@ function createMerchantsRouter({
         }
         await invalidateMerchantCache(req.merchant.id);
 
+        // Branding feeds the SEP-0001 [ORG] section; drop cached copies everywhere.
+        await invalidateStellarToml(req.merchant.id);
+
         res.json({ branding_config: data.branding_config });
       } catch (err) {
         next(err);

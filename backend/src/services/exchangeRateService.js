@@ -1,24 +1,5 @@
-/**
- * Multi-currency Exchange Rate Service
- *
- * Refactored from the inline path-payment-quote route handler into a dedicated
- * service module with clear responsibilities:
- *   1. Cache-first lookup via ExchangeRateCache
- *   2. Horizon strict-receive-path query on cache miss
- *   3. Slippage application + response shaping
- *   4. Prometheus metrics
- *
- * Concurrency control (issue #1445):
- *   - Concurrent misses for the same quote share ONE load per process
- *     (ExchangeRateCache.getOrLoad single-flight).
- *   - When configureExchangeRateCoordination() has been given a live Redis
- *     client, that load is further coordinated across instances by a
- *     distributed lock + shared quote store (exchange-rate-coordinator.js).
- *     Coordination fails open to a direct Horizon query.
- *
- * The route handler calls getExchangeRateQuote() and only handles HTTP concerns;
- * all exchange-rate logic lives here.
- */
+
+ 
 
 import { findStrictReceivePaths } from '../lib/stellar.js';
 import {
@@ -26,7 +7,15 @@ import {
   generateRateCacheKey,
 } from '../lib/exchange-rate-cache.js';
 import { ExchangeRateCoordinator } from '../lib/exchange-rate-coordinator.js';
+import { withOracleRetry } from '../lib/exchange-rate-oracle-retry.js';
 import { logger } from '../lib/logger.js';
+import {
+  sanitizeQuote,
+  sanitizeQuoteRequest,
+  ExchangeRateValidationError,
+} from '../lib/exchange-rate-oracle-sanitizer.js';
+
+export { ExchangeRateValidationError };
 
 const DEFAULT_SLIPPAGE = parseFloat(process.env.PATH_PAYMENT_SLIPPAGE ?? '0.01');
 
@@ -52,7 +41,7 @@ export function configureExchangeRateCoordination({ redisClient, ...options } = 
     coordinator = null;
     return false;
   }
-  coordinator = new ExchangeRateCoordinator({ redisClient, ...options });
+  coordinator = new ExchangeRateCoordinator({ redisClient, sanitize: sanitizeQuote, ...options });
   logger.info('Exchange-rate cache distributed coordination enabled');
   return true;
 }
@@ -90,15 +79,17 @@ export class NoPathFoundError extends ExchangeRateError {
  * @param {number} [params.slippage]
  * @returns {Promise<ExchangeRateQuote>}
  */
-export async function getExchangeRateQuote({
-  sourceAssetCode,
-  sourceAssetIssuer = null,
-  destAssetCode,
-  destAssetIssuer = null,
-  destAmount,
-  sourceAccount = null,
-  slippage = DEFAULT_SLIPPAGE,
-}) {
+export async function getExchangeRateQuote(params) {
+  const {
+    sourceAssetCode,
+    sourceAssetIssuer,
+    destAssetCode,
+    destAssetIssuer,
+    destAmount,
+    sourceAccount,
+    slippage,
+  } = sanitizeQuoteRequest({ slippage: DEFAULT_SLIPPAGE, ...(params ?? {}) });
+
   const cache = getExchangeRateCache();
   const cacheKey = generateRateCacheKey(
     sourceAssetCode,
@@ -108,15 +99,18 @@ export async function getExchangeRateQuote({
     destAssetIssuer,
   );
 
-  const fetchFromHorizon = () => fetchQuoteFromHorizon({
-    sourceAssetCode,
-    sourceAssetIssuer,
-    destAssetCode,
-    destAssetIssuer,
-    destAmount,
-    sourceAccount,
-    slippage,
-  });
+  const fetchFromHorizon = () => withOracleRetry(
+    () => fetchQuoteFromHorizon({
+      sourceAssetCode,
+      sourceAssetIssuer,
+      destAssetCode,
+      destAssetIssuer,
+      destAmount,
+      sourceAccount,
+      slippage,
+    }),
+    { label: 'exchange-rate-oracle-fetch' },
+  );
 
   // Captured per call so a later reconfiguration cannot change an in-flight load.
   const activeCoordinator = coordinator;
@@ -180,7 +174,46 @@ async function fetchQuoteFromHorizon({
     cached:                  false,
   };
 
-  return quote;
+  const sanitized = sanitizeQuote(quote);
+  if (!sanitized) {
+    logger.warn(
+      { sourceAsset: sourceAssetCode, destAsset: destAssetCode, hops: Array.isArray(path.path) ? path.path.length : null },
+      'Rejected malformed exchange rate quote from Horizon',
+    );
+    const error = new ExchangeRateError('Horizon returned an invalid exchange rate quote', 502);
+    error.status = 502;
+    // The same Horizon answer would be rejected again; do not retry it.
+    error.retryable = false;
+    throw error;
+  }
+  return sanitized;
+}
+
+/**
+ * Cache key for possibly-unsanitized parameters. Invalidation must never
+ * throw, so input that fails strict validation falls back to the raw key
+ * (it can only match an entry that was never written).
+ */
+function resolveCacheKey(sourceAsset, destAsset, destAmount, sourceAssetIssuer, destAssetIssuer) {
+  try {
+    const clean = sanitizeQuoteRequest({
+      sourceAssetCode: sourceAsset,
+      sourceAssetIssuer,
+      destAssetCode: destAsset,
+      destAssetIssuer,
+      destAmount,
+      slippage: 0,
+    });
+    return generateRateCacheKey(
+      clean.sourceAssetCode,
+      clean.destAssetCode,
+      clean.destAmount,
+      clean.sourceAssetIssuer,
+      clean.destAssetIssuer,
+    );
+  } catch {
+    return generateRateCacheKey(sourceAsset, destAsset, destAmount, sourceAssetIssuer, destAssetIssuer);
+  }
 }
 
 /**
@@ -195,7 +228,7 @@ export function invalidateExchangeRateQuote(
   destAssetIssuer = null,
 ) {
   const cache = getExchangeRateCache();
-  const key = generateRateCacheKey(sourceAsset, destAsset, destAmount, sourceAssetIssuer, destAssetIssuer);
+  const key = resolveCacheKey(sourceAsset, destAsset, destAmount, sourceAssetIssuer, destAssetIssuer);
   const removed = cache.delete(key);
 
   // Propagate to peers via the shared store. Fire-and-forget keeps this

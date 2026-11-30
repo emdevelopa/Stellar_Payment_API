@@ -21,6 +21,32 @@ vi.mock("sonner", () => ({
   toast: { success: vi.fn(), error: vi.fn() },
 }));
 
+// Animations are irrelevant here and would add unknown props to the DOM nodes.
+type MotionProps = React.HTMLAttributes<HTMLDivElement> & {
+  initial?: unknown;
+  animate?: unknown;
+  exit?: unknown;
+};
+// `motion.div` forwards its ref, as the real one does: the dialog's focus trap needs it.
+vi.mock("framer-motion", async () => {
+  const { forwardRef } = await import("react");
+  return {
+    AnimatePresence: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+    MotionConfig: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+    motion: {
+      div: forwardRef<HTMLDivElement, MotionProps>(function MotionDiv(
+        { initial, animate, exit, ...rest },
+        ref,
+      ) {
+        void initial;
+        void animate;
+        void exit;
+        return <div ref={ref} {...rest} />;
+      }),
+    },
+  };
+});
+
 const TX_HASH = "0123456789abcdef".repeat(4);
 const EXPLORER_URL = `https://stellar.expert/explorer/testnet/tx/${TX_HASH}`;
 const COPY_LABEL = "Copy Stellar Expert link";
@@ -107,7 +133,8 @@ describe("TransactionResultModal rendering", () => {
   it("links to the transaction on Stellar Expert in a new, isolated tab", () => {
     renderModal();
 
-    const link = screen.getByRole("link", { name: "View on Stellar Expert" });
+    // The accessible name says it opens a new tab, so the surprise is announced.
+    const link = screen.getByRole("link", { name: "View on Stellar Expert (opens in a new tab)" });
     expect(link).toHaveAttribute("href", EXPLORER_URL);
     expect(link).toHaveAttribute("target", "_blank");
     expect(link.getAttribute("rel")).toContain("noopener");

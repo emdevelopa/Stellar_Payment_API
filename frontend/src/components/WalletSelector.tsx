@@ -1,11 +1,12 @@
 "use client";
 
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useId, useState } from "react";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
 import { useWallet } from "@/lib/wallet-context";
 import { connectWalletConnect } from "@/lib/wallet-walletconnect";
-import { QRCodeSVG } from "qrcode.react";
+import LazyQRCodeSVG from "./LazyQRCodeSVG";
+import { Spinner } from "./ui/Spinner";
 
 interface WalletSelectorProps {
   networkPassphrase: string;
@@ -188,6 +189,9 @@ export default function WalletSelector({
   const [wcUri, setWcUri] = useState<string | null>(null);
   const [wcError, setWcError] = useState<string | null>(null);
   const [connectError, setConnectError] = useState<string | null>(null);
+  const headingId = useId();
+  const descriptionId = useId();
+  const optionIdPrefix = useId();
 
   useEffect(() => {
     mountedRef.current = true;
@@ -348,36 +352,12 @@ export default function WalletSelector({
     }
   }
 
-  function handleListKeyDown(event: KeyboardEvent<HTMLUListElement>) {
-    const key = event.key;
-    if (key !== "ArrowDown" && key !== "ArrowUp" && key !== "Home" && key !== "End") return;
-
-    const options = Array.from(
-      listRef.current?.querySelectorAll<HTMLButtonElement>(
-        "button[data-wallet-option]:not([disabled])",
-      ) ?? [],
-    );
-    if (options.length === 0) return;
-
-    const current = options.findIndex((option) => option === document.activeElement);
-    if (current === -1 && key !== "Home" && key !== "End") return;
-
-    event.preventDefault();
-    if (key === "Home") {
-      options[0]?.focus();
-      return;
-    }
-    if (key === "End") {
-      options[options.length - 1]?.focus();
-      return;
-    }
-    const delta = key === "ArrowDown" ? 1 : -1;
-    const next = (current + delta + options.length) % options.length;
-    options[next]?.focus();
-  }
-
-  const errorMessage = wcError || connectError;
-  const qrSize = compact ? 160 : 200;
+  // What a screen reader is told while a connection is in progress. The Spinner inside the
+  // button is hidden from assistive technology, so this live region carries the progress.
+  const connectingProvider = providers.find((p) => p.id === connecting);
+  const progressMessage = connectingProvider
+    ? `${connectingProvider.id === "walletconnect" ? t("walletConnectWaiting") : t("connecting")} ${connectingProvider.name}`
+    : "";
 
   return (
     <section
@@ -389,83 +369,42 @@ export default function WalletSelector({
       className="flex w-full max-w-full flex-col gap-4"
     >
       <div>
-        <p id={headingId} className="text-sm font-bold text-[#0A0A0A] sm:text-base">
-          {t("chooseWallet")}
-        </p>
-        <p id={descriptionId} className="mt-0.5 text-xs font-medium leading-relaxed text-[#6B6B6B] sm:text-sm">
-          {t("description")}
-        </p>
+        <p id={headingId} className="text-sm font-bold text-[#0A0A0A]">{t("chooseWallet")}</p>
+        <p id={descriptionId} className="mt-0.5 text-xs text-[#6B6B6B]">{t("description")}</p>
       </div>
 
-      <ul
-        ref={listRef}
-        aria-label={t("walletListLabel")}
-        className="flex w-full flex-col gap-2 sm:gap-3"
-        onKeyDown={handleListKeyDown}
+      <div
+        role="group"
+        aria-labelledby={headingId}
+        aria-describedby={descriptionId}
+        className="flex flex-col gap-3"
       >
-        {providers.map((provider) => {
-          const isWalletConnect = provider.id === "walletconnect";
-          const isConnecting = connecting === provider.id;
-          const isOptimistic = optimisticId === provider.id;
-          const isRolledBack = rolledBackId === provider.id && !isConnecting;
-          const availability = installed[provider.id];
-          const isChecking = availability === undefined;
-          const isInstalled = availability === true;
-          const isBlocked = connecting !== null && !isConnecting;
-          const state = isConnecting
-            ? "connecting"
-            : isChecking
-              ? "checking"
-              : isRolledBack
-                ? "rolled-back"
-                : isInstalled
-                  ? "ready"
-                  : "unavailable";
-          const statusId = `${headingId}-${provider.id}-status`;
-          const statusText = statusCopy(provider.id, isWalletConnect, isInstalled, isChecking);
+        {providers.map((p) => {
+          const isWc = p.id === "walletconnect";
+          const isConnecting = connecting === p.id;
+          const isInstalled = installed[p.id] ?? false;
+          const isDisabled = !isInstalled;
+          const nameId = `${optionIdPrefix}-${p.id}-name`;
+          const statusId = `${optionIdPrefix}-${p.id}-status`;
 
           return (
-            <li key={provider.id} className="min-w-0">
-              <button
-                type="button"
-                data-wallet-option="true"
-                data-testid={`wallet-option-${provider.id}`}
-                data-state={state}
-                data-optimistic={isOptimistic ? "true" : undefined}
-                data-rolled-back={isRolledBack ? "true" : undefined}
-                disabled={isBlocked}
-                aria-disabled={isBlocked || !isInstalled ? true : undefined}
-                aria-busy={isConnecting ? true : undefined}
-                aria-pressed={isOptimistic ? true : undefined}
-                aria-describedby={isConnecting ? undefined : statusId}
-                onClick={() => handleSelect(provider.id)}
-                className="group relative flex min-h-16 w-full touch-manipulation items-center gap-3 rounded-2xl border border-[#E8E8E8] bg-white px-4 text-left shadow-sm transition-[border-color,box-shadow,transform] duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pluto-300)] focus-visible:ring-offset-2 focus-visible:ring-offset-white motion-reduce:transition-none data-[state=ready]:hover:-translate-y-px data-[state=ready]:hover:border-[var(--pluto-400)] data-[state=ready]:hover:shadow-[0_6px_22px_rgba(74,111,165,0.12)] data-[state=ready]:active:translate-y-0 data-[state=ready]:active:scale-[0.99] motion-reduce:data-[state=ready]:hover:translate-y-0 data-[state=unavailable]:cursor-not-allowed data-[state=unavailable]:opacity-60 data-[state=checking]:cursor-progress data-[state=checking]:opacity-80 data-[optimistic=true]:border-[var(--pluto-400)] data-[optimistic=true]:shadow-[0_8px_24px_rgba(74,111,165,0.16)] data-[state=rolled-back]:border-red-300 data-[state=rolled-back]:bg-red-50 disabled:cursor-not-allowed disabled:opacity-40 sm:gap-4 sm:px-5"
-              >
-                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[#E8E8E8] bg-[#F9F9F9] transition-colors duration-200 group-hover:border-[var(--pluto-200)] group-hover:bg-[var(--pluto-50)] motion-reduce:transition-none">
-                  {ICONS[provider.id] ?? <GenericWalletIcon />}
-                </div>
-
-                <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                  {isConnecting ? (
-                    <span className="flex items-center gap-2 text-sm font-bold text-[#0A0A0A]">
-                      <ConnectingSpinner />
-                      <span id={statusId}>
-                        {isWalletConnect ? t("walletConnectWaiting") : t("connecting")}
-                      </span>
-                    </span>
-                  ) : (
-                    <>
-                      <span className="truncate text-sm font-bold text-[#0A0A0A] transition-colors group-hover:text-[var(--pluto-600)]">
-                        {provider.name}
-                      </span>
-                      <span id={statusId} className="text-xs font-medium leading-relaxed text-[#6B6B6B]">
-                        {statusText}
-                      </span>
-                    </>
-                  )}
-                </div>
-
-                {state === "ready" && (
+            <button
+              key={p.id}
+              type="button"
+              // A wallet that is not installed stays focusable and says why it cannot be
+              // used, instead of being skipped silently by keyboard and screen reader users.
+              // It is inert, and the real `disabled` is kept for "another wallet is connecting".
+              disabled={connecting !== null}
+              aria-disabled={isDisabled ? true : undefined}
+              onClick={isDisabled ? undefined : () => handleSelect(p.id)}
+              aria-busy={isConnecting}
+              aria-labelledby={nameId}
+              aria-describedby={statusId}
+              className="group relative flex h-16 w-full items-center gap-4 rounded-2xl border border-[#E8E8E8] bg-white px-5 text-left shadow-sm transition-[border-color,box-shadow,transform] duration-200 hover:-translate-y-px hover:border-[var(--pluto-400)] hover:shadow-[0_6px_22px_rgba(74,111,165,0.12)] active:translate-y-0 active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pluto-300)] disabled:cursor-not-allowed disabled:opacity-40 aria-disabled:pointer-events-none aria-disabled:opacity-40"
+            >
+              {/* Icon */}
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[#E8E8E8] bg-[#F9F9F9] transition-colors duration-200 group-hover:border-[var(--pluto-200)] group-hover:bg-[var(--pluto-50)]">
+                {ICONS[p.id] ?? (
                   <svg
                     className="h-4 w-4 shrink-0 text-[#C0C0C0] transition-colors duration-200 group-hover:text-[var(--pluto-500)] motion-reduce:transition-none"
                     fill="none"
@@ -477,35 +416,95 @@ export default function WalletSelector({
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
                   </svg>
                 )}
-              </button>
-            </li>
+              </div>
+
+              {/* Label */}
+              <div className="flex flex-1 flex-col gap-0.5">
+                {isConnecting ? (
+                  <>
+                    {/* The wallet's name stays available as the button's name while the
+                        progress text is shown in its place. */}
+                    <span id={nameId} className="sr-only">
+                      {p.name}
+                    </span>
+                    <span
+                      id={statusId}
+                      className="flex items-center gap-2 text-sm font-bold text-[#0A0A0A]"
+                    >
+                      {/* Decorative: the Spinner has its own status role, which inside a
+                          button would be read as part of the button's name. */}
+                      <span aria-hidden="true">
+                        <Spinner size="sm" />
+                      </span>
+                      {isWc ? t("walletConnectWaiting") : t("connecting")}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span
+                      id={nameId}
+                      className="text-sm font-bold text-[#0A0A0A] transition-colors group-hover:text-[var(--pluto-600)]"
+                    >
+                      {p.name}
+                    </span>
+                    <span id={statusId} className="text-[10px] font-medium text-[#6B6B6B]">
+                      {isDisabled
+                        ? isWc
+                          ? t("noProjectId")
+                          : t("notInstalled")
+                        : (SUBTITLES[p.id] ?? t("tapToConnect"))}
+                    </span>
+                  </>
+                )}
+              </div>
+
+              {/* Arrow */}
+              {!isConnecting && !isDisabled && (
+                <svg
+                  className="h-4 w-4 shrink-0 text-[#C0C0C0] transition-colors duration-200 group-hover:text-[var(--pluto-500)]"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                  focusable="false"
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth={2}
+                    d="M9 5l7 7-7 7"
+                  />
+                </svg>
+              )}
+            </button>
           );
         })}
       </ul>
 
+      {/* Tells screen reader users that a connection is in progress; the buttons'
+          visible spinner is hidden from them. */}
+      <p role="status" aria-live="polite" className="sr-only">
+        {progressMessage}
+      </p>
+
+      {/* WalletConnect QR */}
       {wcUri && (
         <div
-          className="flex w-full flex-col items-center gap-3 rounded-2xl border border-[#E8E8E8] bg-[#F9F9F9] p-4 sm:p-6"
-          aria-live="polite"
-          data-testid="wallet-connect-qr"
+          className="flex flex-col items-center gap-3 rounded-2xl border border-[#E8E8E8] bg-[#F9F9F9] p-6"
+          role="group"
+          aria-label={t("scanTitle")}
         >
           <p className="text-center text-xs font-bold uppercase tracking-widest text-[#6B6B6B]">
             {t("scanTitle")}
           </p>
-          <div
-            role="img"
-            aria-label={t("qrLabel")}
-            className="w-full max-w-[200px] rounded-xl border border-[#E8E8E8] bg-white p-3 shadow-[0_4px_20px_rgba(0,0,0,0.05)]"
-          >
-            <QRCodeSVG
+          <div className="rounded-xl bg-white p-3 shadow-[0_4px_20px_rgba(0,0,0,0.05)] border border-[#E8E8E8]">
+            <LazyQRCodeSVG
               value={wcUri}
               size={qrSize}
               level="M"
               fgColor="#0A0A0A"
               bgColor="#ffffff"
-              aria-hidden="true"
-              focusable="false"
-              className="mx-auto h-auto w-full"
+              title={t("scanTitle")}
             />
           </div>
           <p className="max-w-xs text-center text-xs font-medium leading-relaxed text-[#6B6B6B]">
@@ -518,8 +517,6 @@ export default function WalletSelector({
         <div
           className="rounded-xl border border-red-200 bg-red-50 p-3 text-center text-sm font-medium leading-relaxed text-red-800"
           role="alert"
-          aria-live="assertive"
-          data-testid="wallet-selector-error"
         >
           {errorMessage}
         </div>
@@ -530,13 +527,10 @@ export default function WalletSelector({
           href="https://freighter.app"
           target="_blank"
           rel="noopener noreferrer"
-          referrerPolicy="no-referrer"
-          data-testid="wallet-install-freighter"
-          aria-label={`${t("installFreighter")} ${t("opensNewTab")}`}
-          className="rounded-sm text-center text-[10px] font-bold uppercase tracking-widest text-[var(--pluto-500)] underline decoration-[var(--pluto-200)] underline-offset-4 transition-colors duration-150 hover:text-[var(--pluto-700)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pluto-300)] focus-visible:ring-offset-2"
+          className="text-center text-[10px] font-bold uppercase tracking-widest text-[var(--pluto-500)] transition-colors duration-150 hover:text-[var(--pluto-700)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pluto-300)]"
         >
-          {t("installFreighter")}
-          <span aria-hidden="true"> →</span>
+          Don&apos;t have Freighter? Install it →{" "}
+          <span className="sr-only">(opens in a new tab)</span>
         </a>
       )}
     </section>

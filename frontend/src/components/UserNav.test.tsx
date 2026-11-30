@@ -1,343 +1,446 @@
+/**
+ * Tests for UserNav, the signed-in merchant's account menu.
+ *
+ * #1844: keyboard focus management and screen reader labels (menu button pattern).
+ * #1848: snapshot tests and a user interaction suite.
+ */
+
 import React from "react";
-import { fireEvent, render, screen } from "@testing-library/react";
-import "@testing-library/jest-dom/vitest";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { SWIPE_DISMISS_DISTANCE_PX } from "@/hooks/useSwipeToDismiss";
-import UserNav, { accountInitials } from "./UserNav";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import UserNav from "./UserNav";
 
-const navigation = vi.hoisted(() => ({
-  push: vi.fn(),
-  pathname: "/dashboard",
-}));
+const merchant = vi.hoisted(() => ({ current: null as null | { business_name: string; email: string } }));
+const logout = vi.hoisted(() => vi.fn());
+const push = vi.hoisted(() => vi.fn());
 
-const session = vi.hoisted(() => ({
-  merchant: {
-    business_name: "Stellar Apex Ltd",
-    email: "merchant@stellar.org",
-    api_key: "sk_live_secret_value",
-    webhook_secret: "whsec_secret_value",
-  } as {
-    business_name: string;
-    email: string;
-    api_key?: string;
-    webhook_secret?: string;
-  } | null,
-  logout: vi.fn(),
-}));
+// The real next/link forwards its ref. Radix's `asChild` needs that to track the item for
+// keyboard navigation, so the stand-in must forward it too.
+vi.mock("next/link", async () => {
+  const { forwardRef } = await import("react");
+  return {
+    default: forwardRef<HTMLAnchorElement, React.AnchorHTMLAttributes<HTMLAnchorElement> & { href: string }>(
+      function Link({ href, children, ...rest }, ref) {
+        return (
+          <a ref={ref} href={href} {...rest}>
+            {children}
+          </a>
+        );
+      },
+    ),
+  };
+});
 
-vi.mock("next/link", () => ({
-  default: ({
-    href,
-    onClick,
-    children,
-    ...props
-  }: React.AnchorHTMLAttributes<HTMLAnchorElement> & { href: string }) => (
-    <a href={href} onClick={onClick} {...props}>
-      {children}
-    </a>
-  ),
-}));
-
-vi.mock("next/navigation", () => ({
-  useRouter: () => ({ push: navigation.push }),
-  usePathname: () => navigation.pathname,
-}));
-
-vi.mock("next-intl", () => ({
-  useTranslations: () => (key: string) =>
-    ({
-      openMenu: "Open account menu",
-      closeMenu: "Close account menu",
-      menuTitle: "Account",
-      menuDescription: "Signed-in account, organization, and session actions.",
-      organization: "Organization",
-      sessionNavigation: "Session navigation",
-      dashboard: "Dashboard",
-      accountSettings: "Account Settings",
-      supportCenter: "Support Center",
-      signOut: "Sign Out",
-      swipeHint: "Swipe down to close",
-    })[key] ?? key,
-}));
+vi.mock("next/navigation", () => ({ useRouter: () => ({ push }) }));
 
 vi.mock("@/lib/merchant-store", () => ({
-  useMerchantMetadata: () => session.merchant,
-  useMerchantLogout: () => session.logout,
+  useMerchantMetadata: () => merchant.current,
+  useMerchantLogout: () => logout,
 }));
 
-const originalMatchMedia = window.matchMedia;
+// Radix measures and scrolls with browser APIs jsdom does not implement.
+beforeAll(() => {
+  class ResizeObserverStub {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  vi.stubGlobal("ResizeObserver", ResizeObserverStub);
+  window.HTMLElement.prototype.hasPointerCapture = vi.fn(() => false);
+  window.HTMLElement.prototype.setPointerCapture = vi.fn();
+  window.HTMLElement.prototype.releasePointerCapture = vi.fn();
+  window.HTMLElement.prototype.scrollIntoView = vi.fn();
+});
 
-function installMatchMedia(drawer: boolean) {
-  window.matchMedia = vi.fn().mockImplementation((query: string) => ({
-    matches: drawer && query.includes("max-width"),
-    media: query,
-    onchange: null,
-    addListener: vi.fn(),
-    removeListener: vi.fn(),
-    addEventListener: vi.fn(),
-    removeEventListener: vi.fn(),
-    dispatchEvent: vi.fn(),
-  }));
-}
+const ACME = { business_name: "Acme Corp", email: "ops@acme.test" };
 
-function renderNav() {
-  return render(<UserNav />);
-}
+// Radix marks everything outside an open menu `aria-hidden`, which is correct for assistive
+// technology, so the trigger has to be looked up with `hidden: true` while the menu is open.
+const trigger = () => screen.getByRole("button", { name: /account menu/i, hidden: true });
+const menu = () => screen.getByRole("menu");
 
-function openMenu() {
-  fireEvent.click(screen.getByTestId("user-nav-trigger"));
-  return screen.getByTestId("user-nav-menu");
+function setup(current: typeof merchant.current = ACME) {
+  merchant.current = current;
+  // An open modal menu sets `pointer-events: none` on the body, so clicking "outside" it
+  // would be refused by user-event's own check, though a real user can do it.
+  const user = userEvent.setup({ pointerEventsCheck: 0 });
+  const view = render(<UserNav />);
+  return { user, ...view };
 }
 
 /**
- * Drive a touch gesture. `elapsed` is the time between start and release so
- * tests can distinguish a slow drag from a flick.
+ * A copy of `node` with Radix's auto-generated ids (`radix-:r5:`) replaced by a fixed
+ * placeholder. They depend on how many components rendered before, so a snapshot that kept
+ * them would fail whenever the tests ran in a different order or on their own.
  */
-function swipe(
-  element: Element,
-  from: { x: number; y: number },
-  to: { x: number; y: number },
-  elapsed = 400,
-) {
-  let now = 1_000;
-  const spy = vi.spyOn(Date, "now").mockImplementation(() => now);
-  fireEvent.touchStart(element, { touches: [{ clientX: from.x, clientY: from.y }] });
-  fireEvent.touchMove(element, { touches: [{ clientX: to.x, clientY: to.y }] });
-  now += elapsed;
-  fireEvent.touchEnd(element, { changedTouches: [{ clientX: to.x, clientY: to.y }] });
-  spy.mockRestore();
+function stable(node: Element): Element {
+  const clone = node.cloneNode(true) as Element;
+  for (const element of [clone, ...Array.from(clone.querySelectorAll("*"))]) {
+    for (const name of ["id", "aria-controls", "aria-labelledby", "aria-describedby"]) {
+      const value = element.getAttribute(name);
+      if (value) element.setAttribute(name, value.replace(/radix-:[0-9a-z]+:/g, "radix-:id:"));
+    }
+  }
+  return clone;
 }
 
-describe("accountInitials", () => {
-  it("uses the first two organization initials", () => {
-    expect(accountInitials("Stellar Apex Ltd", "merchant@stellar.org")).toBe("SA");
-  });
+async function openWithKeyboard(user: ReturnType<typeof userEvent.setup>) {
+  await user.tab();
+  await user.keyboard("{Enter}");
+  await screen.findByRole("menu");
+}
 
-  it("falls back to the email, then a placeholder", () => {
-    expect(accountInitials("  ", "ada@pluto.cc")).toBe("A");
-    expect(accountInitials("  ", "  ")).toBe("?");
-  });
+beforeEach(() => {
+  logout.mockClear();
+  push.mockClear();
+  merchant.current = ACME;
 });
 
-describe("UserNav", () => {
-  beforeEach(() => {
-    navigation.push.mockClear();
-    navigation.pathname = "/dashboard";
-    session.logout.mockClear();
-    session.merchant = {
-      business_name: "Stellar Apex Ltd",
-      email: "merchant@stellar.org",
-      api_key: "sk_live_secret_value",
-      webhook_secret: "whsec_secret_value",
-    };
-    installMatchMedia(false);
-    document.body.style.overflow = "auto";
-  });
+afterEach(() => {
+  merchant.current = null;
+});
 
-  afterEach(() => {
-    window.matchMedia = originalMatchMedia;
-    document.body.style.overflow = "";
-  });
+describe("UserNav rendering", () => {
+  it("renders nothing when nobody is signed in", () => {
+    const { container } = setup(null);
 
-  it("renders nothing when there is no merchant session", () => {
-    session.merchant = null;
-    const { container } = renderNav();
     expect(container).toBeEmptyDOMElement();
   });
 
-  it("shows the organization on the trigger and keeps secrets out of the menu", () => {
-    renderNav();
+  it("matches the snapshot for a merchant with a business name (closed)", () => {
+    const { container } = setup();
 
-    expect(screen.getByTestId("user-nav-trigger")).toHaveAccessibleName("Open account menu");
-    expect(screen.getByText("SA")).toBeInTheDocument();
-    expect(screen.getByText("Stellar Apex Ltd")).toBeInTheDocument();
-
-    openMenu();
-
-    expect(screen.getByRole("dialog", { name: "Account" })).toBeInTheDocument();
-    expect(screen.getByTestId("user-nav-organization")).toHaveTextContent("Stellar Apex Ltd");
-    expect(screen.getAllByText("merchant@stellar.org").length).toBeGreaterThan(0);
-    expect(document.body.textContent).not.toContain("sk_live_secret_value");
-    expect(document.body.textContent).not.toContain("whsec_secret_value");
+    expect(stable(container)).toMatchSnapshot();
   });
 
-  it("marks the current session destination and links to the fixed routes", () => {
-    renderNav();
-    openMenu();
+  it("matches the snapshot for a merchant without a business name (closed)", () => {
+    const { container } = setup({ business_name: "", email: "solo@acme.test" });
 
-    expect(screen.getByTestId("user-nav-dashboard")).toHaveAttribute("href", "/dashboard");
-    expect(screen.getByTestId("user-nav-dashboard")).toHaveAttribute("aria-current", "page");
-    expect(screen.getByTestId("user-nav-settings")).toHaveAttribute("href", "/settings");
-    expect(screen.getByTestId("user-nav-settings")).not.toHaveAttribute("aria-current");
-    expect(screen.getByTestId("user-nav-support")).toHaveAttribute("href", "/support");
+    expect(stable(container)).toMatchSnapshot();
   });
 
-  it("closes from the close button and returns focus to the trigger", () => {
-    renderNav();
-    const trigger = screen.getByTestId("user-nav-trigger");
-    trigger.focus();
-    openMenu();
+  it("matches the snapshot of the open menu", async () => {
+    const { user } = setup();
 
-    expect(screen.getByRole("dialog")).toHaveFocus();
-    fireEvent.click(screen.getByTestId("user-nav-close"));
+    await user.click(trigger());
 
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    expect(trigger).toHaveFocus();
+    expect(stable(await screen.findByRole("menu"))).toMatchSnapshot();
   });
 
-  it("closes on Escape and wraps Tab inside the menu", () => {
-    renderNav();
-    const trigger = screen.getByTestId("user-nav-trigger");
-    trigger.focus();
-    openMenu();
+  it.each([
+    ["Acme Corp", "AC"],
+    ["Acme", "A"],
+    ["Acme Widgets International", "AW"],
+    ["acme corp", "AC"],
+  ])("shows %j as the initials %j", (business_name, expected) => {
+    setup({ business_name, email: "x@y.test" });
 
-    const dialog = screen.getByRole("dialog");
-    const closeButton = screen.getByRole("button", { name: "Close account menu" });
-    const signOut = screen.getByRole("button", { name: "Sign Out" });
-
-    fireEvent.keyDown(dialog, { key: "Tab" });
-    expect(closeButton).toHaveFocus();
-
-    fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
-    expect(signOut).toHaveFocus();
-
-    fireEvent.keyDown(document, { key: "Tab" });
-    expect(closeButton).toHaveFocus();
-
-    fireEvent.keyDown(document, { key: "Escape" });
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    expect(trigger).toHaveFocus();
+    expect(screen.getByText(expected)).toBeInTheDocument();
   });
 
-  it("closes the dropdown when pressing outside it, not when pressing inside", () => {
-    renderNav();
-    openMenu();
+  it("falls back to the first letter of the email when there is no business name", () => {
+    setup({ business_name: "", email: "zed@acme.test" });
 
-    fireEvent.mouseDown(screen.getByTestId("user-nav-dashboard"));
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
-
-    fireEvent.mouseDown(document.body);
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByText("Z")).toBeInTheDocument();
   });
 
-  it("signs out through the merchant store and a fixed login route", () => {
-    renderNav();
-    openMenu();
-    fireEvent.click(screen.getByTestId("user-nav-sign-out"));
+  it("shows the business name and email next to the avatar", () => {
+    setup();
 
-    expect(session.logout).toHaveBeenCalledTimes(1);
-    expect(navigation.push).toHaveBeenCalledTimes(1);
-    expect(navigation.push).toHaveBeenCalledWith("/login");
-    expect(session.logout.mock.invocationCallOrder[0]).toBeLessThan(
-      navigation.push.mock.invocationCallOrder[0],
-    );
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getAllByText("Acme Corp").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("ops@acme.test").length).toBeGreaterThan(0);
   });
 
-  it("keeps the desktop menu as a dropdown without a drawer handle or scroll lock", () => {
-    renderNav();
-    openMenu();
+  it("is closed to begin with", () => {
+    setup();
 
-    expect(screen.getByTestId("user-nav-menu")).toHaveAttribute("data-variant", "dropdown");
-    expect(screen.queryByTestId("user-nav-drawer-handle")).not.toBeInTheDocument();
-    expect(screen.queryByText("Swipe down to close")).not.toBeInTheDocument();
-    expect(document.body.style.overflow).toBe("auto");
-
-    swipe(screen.getByTestId("user-nav-menu"), { x: 40, y: 20 }, { x: 40, y: 240 });
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   });
 });
 
-describe("UserNav drawer", () => {
-  beforeEach(() => {
-    navigation.push.mockClear();
-    navigation.pathname = "/settings/branding";
-    session.logout.mockClear();
-    session.merchant = {
-      business_name: "Stellar Apex Ltd",
-      email: "merchant@stellar.org",
-    };
-    installMatchMedia(true);
-    document.body.style.overflow = "auto";
+describe("UserNav screen reader labels (#1844)", () => {
+  it("names the button with its visible text, then what it is for (label in name)", () => {
+    setup();
+
+    expect(trigger()).toHaveAccessibleName("Acme Corp ops@acme.test, account menu");
   });
 
-  afterEach(() => {
-    window.matchMedia = originalMatchMedia;
-    document.body.style.overflow = "";
+  it("names the button from the email alone when there is no business name", () => {
+    setup({ business_name: "", email: "solo@acme.test" });
+
+    expect(trigger()).toHaveAccessibleName("solo@acme.test, account menu");
   });
 
-  it("opens a bottom drawer, locks scroll, and closes from the backdrop", () => {
-    renderNav();
-    openMenu();
+  it("tells assistive technology the button opens a menu, and whether it is open", async () => {
+    const { user } = setup();
+    expect(trigger()).toHaveAttribute("aria-haspopup", "menu");
+    expect(trigger()).toHaveAttribute("aria-expanded", "false");
 
-    const menu = screen.getByTestId("user-nav-menu");
-    expect(menu).toHaveAttribute("data-variant", "drawer");
-    expect(menu).toHaveAttribute("aria-modal", "true");
-    expect(screen.getByTestId("user-nav-drawer-handle")).toBeInTheDocument();
-    expect(screen.getByText("Swipe down to close")).toBeInTheDocument();
-    expect(screen.getByTestId("user-nav-settings")).toHaveAttribute("aria-current", "page");
-    expect(document.body.style.overflow).toBe("hidden");
+    await user.click(trigger());
 
-    fireEvent.click(screen.getByTestId("user-nav-backdrop"));
-
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    expect(document.body.style.overflow).toBe("auto");
+    expect(trigger()).toHaveAttribute("aria-expanded", "true");
   });
 
-  it("dismisses on a long downward swipe and on a fast flick", () => {
-    renderNav();
-    const menu = openMenu();
+  it("points the button at the menu it controls", async () => {
+    const { user } = setup();
 
-    swipe(
-      menu,
-      { x: 80, y: 40 },
-      { x: 80, y: 40 + SWIPE_DISMISS_DISTANCE_PX },
-      800,
-    );
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await user.click(trigger());
 
-    const again = openMenu();
-    swipe(again, { x: 80, y: 40 }, { x: 80, y: 90 }, 40);
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(trigger().getAttribute("aria-controls")).toBe(menu().id);
   });
 
-  it("snaps back on a short slow drag, an upward swipe, and a sideways swipe", () => {
-    renderNav();
-    const menu = openMenu();
+  it("hides the decorative initials and every icon from assistive technology", async () => {
+    const { user } = setup();
+    await user.click(trigger());
 
-    swipe(menu, { x: 80, y: 40 }, { x: 80, y: 80 }, 800);
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
-    expect(menu).not.toHaveAttribute("data-dragging");
-
-    swipe(menu, { x: 80, y: 200 }, { x: 80, y: 40 }, 100);
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
-
-    swipe(menu, { x: 20, y: 80 }, { x: 220, y: 90 }, 100);
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.getByText("AC")).toHaveAttribute("aria-hidden", "true");
+    expect(document.body.querySelectorAll("svg:not([aria-hidden='true'])")).toHaveLength(0);
   });
 
-  it("does not dismiss when the menu body is scrolled down", () => {
-    renderNav();
-    openMenu();
-    const body = screen.getByTestId("user-nav-body");
-    body.scrollTop = 48;
+  it("is a menu of named menu items", async () => {
+    const { user } = setup();
+    await user.click(trigger());
 
-    swipe(
-      screen.getByTestId("user-nav-dashboard"),
-      { x: 40, y: 20 },
-      { x: 40, y: 20 + SWIPE_DISMISS_DISTANCE_PX + 40 },
-      200,
-    );
-
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    const items = within(menu()).getAllByRole("menuitem");
+    expect(items.map((item) => item.textContent?.trim())).toEqual([
+      "Dashboard",
+      "Account Settings",
+      "Support Center",
+      "Sign Out",
+    ]);
   });
 
-  it("ignores a touch end that never started", () => {
-    renderNav();
-    const menu = openMenu();
+  it("links the navigation items to their pages", async () => {
+    const { user } = setup();
+    await user.click(trigger());
 
-    fireEvent.touchEnd(menu, { changedTouches: [{ clientX: 10, clientY: 400 }] });
+    expect(screen.getByRole("menuitem", { name: "Dashboard" })).toHaveAttribute("href", "/dashboard");
+    expect(screen.getByRole("menuitem", { name: "Account Settings" })).toHaveAttribute("href", "/settings");
+    expect(screen.getByRole("menuitem", { name: "Support Center" })).toHaveAttribute("href", "/support");
+  });
 
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
+  it("separates Sign Out from the navigation items", async () => {
+    const { user } = setup();
+    await user.click(trigger());
+
+    expect(within(menu()).getByRole("separator")).toBeInTheDocument();
+  });
+
+  it("gives the button a visible keyboard focus ring", () => {
+    setup();
+
+    expect(trigger()).toHaveClass("focus-visible:ring-2");
+  });
+});
+
+describe("UserNav opening and closing", () => {
+  it("opens when the button is clicked", async () => {
+    const { user } = setup();
+
+    await user.click(trigger());
+
+    expect(await screen.findByRole("menu")).toBeInTheDocument();
+  });
+
+  it("closes when the button is clicked again", async () => {
+    const { user } = setup();
+    await user.click(trigger());
+    await screen.findByRole("menu");
+
+    await user.click(trigger());
+
+    await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
+  });
+
+  it("closes when Escape is pressed", async () => {
+    const { user } = setup();
+    await user.click(trigger());
+    await screen.findByRole("menu");
+
+    await user.keyboard("{Escape}");
+
+    await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
+  });
+
+  it("returns focus to the button after Escape", async () => {
+    const { user } = setup();
+    await openWithKeyboard(user);
+
+    await user.keyboard("{Escape}");
+
+    await waitFor(() => expect(trigger()).toHaveFocus());
+  });
+
+  it("closes when the user clicks outside it", async () => {
+    const { user } = setup();
+    await user.click(trigger());
+    await screen.findByRole("menu");
+
+    await user.click(document.body);
+
+    await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
+  });
+
+  it("keeps focus inside the open menu when Tab is pressed (it is modal)", async () => {
+    const { user } = setup();
+    await openWithKeyboard(user);
+    await waitFor(() => expect(screen.getByRole("menuitem", { name: "Dashboard" })).toHaveFocus());
+
+    await user.tab();
+
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    expect(within(menu()).getAllByRole("menuitem")).toContain(document.activeElement);
+  });
+
+  it("closes after a navigation item is chosen", async () => {
+    const { user } = setup();
+    await user.click(trigger());
+
+    await user.click(await screen.findByRole("menuitem", { name: "Account Settings" }));
+
+    await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
+  });
+
+  it("can be reopened after closing", async () => {
+    const { user } = setup();
+    await user.click(trigger());
+    await screen.findByRole("menu");
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
+
+    await user.click(trigger());
+
+    expect(await screen.findByRole("menu")).toBeInTheDocument();
+  });
+});
+
+describe("UserNav keyboard operation (#1844)", () => {
+  it("is reachable with Tab", async () => {
+    const { user } = setup();
+
+    await user.tab();
+
+    expect(trigger()).toHaveFocus();
+  });
+
+  it.each(["{Enter}", " ", "{ArrowDown}"])("opens with %j", async (key) => {
+    const { user } = setup();
+    await user.tab();
+
+    await user.keyboard(key);
+
+    expect(await screen.findByRole("menu")).toBeInTheDocument();
+  });
+
+  it("moves focus to the first item when opened from the keyboard", async () => {
+    const { user } = setup();
+
+    await openWithKeyboard(user);
+
+    await waitFor(() => expect(screen.getByRole("menuitem", { name: "Dashboard" })).toHaveFocus());
+  });
+
+  it("moves down and up through the items with the arrow keys", async () => {
+    const { user } = setup();
+    await openWithKeyboard(user);
+
+    await user.keyboard("{ArrowDown}");
+    await waitFor(() => expect(screen.getByRole("menuitem", { name: "Account Settings" })).toHaveFocus());
+
+    await user.keyboard("{ArrowDown}");
+    await waitFor(() => expect(screen.getByRole("menuitem", { name: "Support Center" })).toHaveFocus());
+
+    await user.keyboard("{ArrowUp}");
+    await waitFor(() => expect(screen.getByRole("menuitem", { name: "Account Settings" })).toHaveFocus());
+  });
+
+  it("wraps from the last item to the first", async () => {
+    const { user } = setup();
+    await openWithKeyboard(user);
+
+    await user.keyboard("{End}");
+    await waitFor(() => expect(screen.getByRole("menuitem", { name: "Sign Out" })).toHaveFocus());
+
+    await user.keyboard("{ArrowDown}");
+    await waitFor(() => expect(screen.getByRole("menuitem", { name: "Dashboard" })).toHaveFocus());
+  });
+
+  it("jumps to the first and last items with Home and End", async () => {
+    const { user } = setup();
+    await openWithKeyboard(user);
+
+    await user.keyboard("{End}");
+    await waitFor(() => expect(screen.getByRole("menuitem", { name: "Sign Out" })).toHaveFocus());
+
+    await user.keyboard("{Home}");
+    await waitFor(() => expect(screen.getByRole("menuitem", { name: "Dashboard" })).toHaveFocus());
+  });
+
+  it("moves to an item by typing its first letter", async () => {
+    const { user } = setup();
+    await openWithKeyboard(user);
+
+    await user.keyboard("a");
+
+    await waitFor(() => expect(screen.getByRole("menuitem", { name: "Account Settings" })).toHaveFocus());
+  });
+});
+
+describe("UserNav signing out", () => {
+  it("signs out and goes to the login page", async () => {
+    const { user } = setup();
+    await user.click(trigger());
+
+    await user.click(await screen.findByRole("menuitem", { name: "Sign Out" }));
+
+    expect(logout).toHaveBeenCalledTimes(1);
+    expect(push).toHaveBeenCalledTimes(1);
+    expect(push).toHaveBeenCalledWith("/login");
+  });
+
+  it("signs out with the keyboard", async () => {
+    const { user } = setup();
+    await openWithKeyboard(user);
+    await user.keyboard("{End}");
+    await waitFor(() => expect(screen.getByRole("menuitem", { name: "Sign Out" })).toHaveFocus());
+
+    await user.keyboard("{Enter}");
+
+    expect(logout).toHaveBeenCalledTimes(1);
+    expect(push).toHaveBeenCalledWith("/login");
+  });
+
+  it("signs out before navigating", async () => {
+    const calls: string[] = [];
+    logout.mockImplementation(() => calls.push("logout"));
+    push.mockImplementation(() => calls.push("push"));
+    const { user } = setup();
+    await user.click(trigger());
+
+    await user.click(await screen.findByRole("menuitem", { name: "Sign Out" }));
+
+    expect(calls).toEqual(["logout", "push"]);
+    logout.mockReset();
+    push.mockReset();
+  });
+
+  it("does not sign out when navigating to another page", async () => {
+    const { user } = setup();
+    await user.click(trigger());
+
+    await user.click(await screen.findByRole("menuitem", { name: "Dashboard" }));
+
+    expect(logout).not.toHaveBeenCalled();
+    expect(push).not.toHaveBeenCalled();
+  });
+
+  it("does not sign out just by opening the menu", async () => {
+    const { user } = setup();
+
+    await user.click(trigger());
+    await screen.findByRole("menu");
+
+    expect(logout).not.toHaveBeenCalled();
   });
 });

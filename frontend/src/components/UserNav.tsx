@@ -1,343 +1,37 @@
 "use client";
 
-/**
- * Account profile and session navigation (#1845).
- *
- * Responsive layout (Drips Wave / Pluto, authenticated shell):
- * - Below the `md` breakpoint (768px) the menu is a bottom drawer: full
- *   width, rounded top, drag handle, and safe-area padding. It is portaled
- *   to `document.body` so the header stacking context cannot clip it.
- * - From `md` up it is an anchored dropdown beside the merchant avatar.
- *
- * Touch (drawer only):
- * - A downward swipe of at least 100px, or a fast downward flick, dismisses
- *   the sheet. The sheet follows the finger and snaps back otherwise.
- * - A drag that starts inside the scrollable body is ignored unless that
- *   body is already at the top, so the menu can still scroll.
- *
- * Every gesture has a non-gesture control (WCAG 2.5.1 and 2.1.2): Close,
- * the backdrop, and Escape. Focus moves into the dialog, Tab wraps inside
- * it, and focus returns to the trigger on close (WCAG 2.4.3). Body scroll
- * is locked while the drawer is open.
- *
- * Session sign-out clears the merchant store and navigates to the fixed
- * `/login` route. Business name and email are rendered as text. API keys
- * and webhook secrets are never read or rendered here.
- */
-
-import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { createPortal } from "react-dom";
 import Link from "next/link";
-import { usePathname, useRouter } from "next/navigation";
-import { useTranslations } from "next-intl";
-import {
-  ArrowRightStartOnRectangleIcon,
-  ChevronDownIcon,
-  Cog6ToothIcon,
-  LifebuoyIcon,
-  Squares2X2Icon,
-  XMarkIcon,
-} from "@heroicons/react/24/outline";
-import { useSwipeToDismiss } from "@/hooks/useSwipeToDismiss";
-import { useMerchantLogout, useMerchantMetadata } from "@/lib/merchant-store";
+import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
+import { useRouter } from "next/navigation";
+import { useMerchantMetadata, useMerchantLogout } from "@/lib/merchant-store";
 
-/** Tailwind `md` starts at 768px. Phones and small tablets get the drawer. */
-const DRAWER_MEDIA_QUERY = "(max-width: 767px)";
+// Shared by the menu items. `data-[highlighted]` is Radix's state for the item the keyboard
+// (or pointer) is on, so arrow-key navigation looks the same as hover (WCAG 2.4.7).
+const ITEM =
+  "flex w-full cursor-pointer items-center gap-3 rounded-xl px-3 py-2.5 text-[10px] font-bold uppercase tracking-widest outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[#0A0A0A]";
 
-const FOCUSABLE =
-  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-
-type MenuIcon = typeof Squares2X2Icon;
-
-const MENU_LINKS: { href: string; labelKey: "dashboard" | "accountSettings" | "supportCenter"; testId: string; icon: MenuIcon }[] = [
-  { href: "/dashboard", labelKey: "dashboard", testId: "user-nav-dashboard", icon: Squares2X2Icon },
-  { href: "/settings", labelKey: "accountSettings", testId: "user-nav-settings", icon: Cog6ToothIcon },
-  { href: "/support", labelKey: "supportCenter", testId: "user-nav-support", icon: LifebuoyIcon },
-];
+const ICON_PROPS = {
+  className: "h-4 w-4",
+  fill: "none",
+  stroke: "currentColor",
+  viewBox: "0 0 24 24",
+  "aria-hidden": true,
+  focusable: false,
+} as const;
 
 /**
- * Up to two initials from the organization name, falling back to the email.
- * Returns "?" when both are blank so the avatar never crashes on empty data.
+ * The signed-in merchant's account menu.
+ *
+ * Built on Radix's dropdown menu, which provides the menu button pattern: the trigger
+ * exposes `aria-haspopup`, `aria-expanded` and `aria-controls`; the list is a `menu` of
+ * `menuitem`s; Enter, Space and ArrowDown open it; arrow keys, Home, End and typing move
+ * through it; Escape and Tab close it; and focus returns to the trigger (WCAG 2.1.1,
+ * 2.4.3, 4.1.2).
  */
-export function accountInitials(businessName: string, email: string): string {
-  const source = businessName.trim() || email.trim();
-  if (!source) return "?";
-
-  const letters = source
-    .split(/\s+/)
-    .filter(Boolean)
-    .map((part) => part[0])
-    .join("")
-    .toUpperCase();
-
-  return letters.slice(0, 2) || "?";
-}
-
-function useDrawerViewport() {
-  const [isDrawer, setIsDrawer] = useState(false);
-
-  useEffect(() => {
-    const media = window.matchMedia(DRAWER_MEDIA_QUERY);
-    const update = () => setIsDrawer(media.matches);
-    update();
-    media.addEventListener("change", update);
-    return () => media.removeEventListener("change", update);
-  }, []);
-
-  return isDrawer;
-}
-
-function isCurrentPath(pathname: string, href: string) {
-  return pathname === href || pathname.startsWith(`${href}/`);
-}
-
-interface AccountMenuDialogProps {
-  variant: "drawer" | "dropdown";
-  panelId: string;
-  panelRef: React.RefObject<HTMLDivElement | null>;
-  displayName: string;
-  email: string;
-  pathname: string;
-  onClose: () => void;
-  onLogout: () => void;
-}
-
-function AccountMenuDialog({
-  variant,
-  panelId,
-  panelRef,
-  displayName,
-  email,
-  pathname,
-  onClose,
-  onLogout,
-}: AccountMenuDialogProps) {
-  const t = useTranslations("userNav");
-  const titleId = useId();
-  const descriptionId = useId();
-  const bodyRef = useRef<HTMLDivElement>(null);
-  const isDrawer = variant === "drawer";
-
-  const { offset, dragging, handlers } = useSwipeToDismiss({
-    onDismiss: onClose,
-    enabled: isDrawer,
-    scrollRef: bodyRef,
-  });
-
-  // Enter animation is removed once it finishes (or the user drags) so the
-  // swipe transform is not overridden by the keyframe.
-  const [entered, setEntered] = useState(false);
-
-  useEffect(() => {
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      setEntered(true);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (dragging) setEntered(true);
-  }, [dragging]);
-
-  const panelTransform = isDrawer && offset > 0 ? `translate3d(0, ${offset}px, 0)` : undefined;
-  const linkClass =
-    "flex min-h-11 items-center gap-3 rounded-xl px-3 text-[10px] font-bold uppercase tracking-widest transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0A0A0A] active:bg-[#EFEFEF]";
-
-  const panel = (
-    <div
-      ref={panelRef}
-      id={panelId}
-      role="dialog"
-      aria-modal={isDrawer}
-      aria-labelledby={titleId}
-      aria-describedby={descriptionId}
-      tabIndex={-1}
-      data-testid="user-nav-menu"
-      data-variant={variant}
-      data-dragging={dragging ? "true" : undefined}
-      onAnimationEnd={() => setEntered(true)}
-      {...(isDrawer ? handlers : {})}
-      style={{ transform: panelTransform }}
-      className={
-        isDrawer
-          ? `relative z-10 flex max-h-[min(85dvh,40rem)] w-full flex-col overflow-hidden rounded-t-3xl border border-b-0 border-[#E8E8E8] bg-white pb-[max(env(safe-area-inset-bottom),0.75rem)] shadow-[0_-24px_60px_rgba(0,0,0,0.16)] outline-none motion-reduce:transition-none ${
-              entered || dragging ? "" : "motion-safe:animate-drawer-in"
-            } ${
-              dragging
-                ? "will-change-transform"
-                : "transition-transform duration-200 ease-out motion-reduce:transition-none"
-            }`
-          : `absolute right-0 z-50 mt-3 flex w-72 origin-top-right flex-col overflow-hidden rounded-2xl border border-[#E8E8E8] bg-white shadow-[0_20px_50px_rgba(0,0,0,0.12)] outline-none ${
-              entered ? "" : "motion-safe:animate-dialog-in"
-            }`
-      }
-    >
-      {isDrawer && (
-        <div
-          className="flex shrink-0 touch-none justify-center pb-1 pt-3"
-          data-testid="user-nav-drawer-handle"
-          aria-hidden="true"
-        >
-          <span
-            className={`h-1.5 w-12 rounded-full transition-colors motion-reduce:transition-none ${
-              dragging ? "bg-mint" : "bg-[#D4D4D4]"
-            }`}
-          />
-        </div>
-      )}
-
-      <div className="flex shrink-0 items-start justify-between gap-3 px-4 pb-3 pt-3">
-        <div className="min-w-0">
-          <h2 id={titleId} className="text-[10px] font-bold uppercase tracking-widest text-[#0A0A0A]">
-            {t("menuTitle")}
-          </h2>
-          <p id={descriptionId} className="sr-only">
-            {t("menuDescription")}
-          </p>
-          <p className="mt-2 text-[9px] font-bold uppercase tracking-[0.18em] text-[#6B6B6B]">
-            {t("organization")}
-          </p>
-          <p className="mt-1 truncate text-sm font-bold text-[#0A0A0A]" data-testid="user-nav-organization">
-            {displayName}
-          </p>
-          {email ? <p className="truncate text-[11px] text-[#6B6B6B]">{email}</p> : null}
-        </div>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label={t("closeMenu")}
-          data-testid="user-nav-close"
-          className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[#6B6B6B] transition-colors hover:bg-[#F5F5F5] hover:text-[#0A0A0A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0A0A0A]"
-        >
-          <XMarkIcon className="h-5 w-5" aria-hidden="true" />
-        </button>
-      </div>
-
-      <div
-        ref={bodyRef}
-        className="overflow-y-auto overscroll-contain px-3 pb-3"
-        data-testid="user-nav-body"
-      >
-        <nav aria-label={t("sessionNavigation")} className="flex flex-col gap-1">
-          {MENU_LINKS.map((item) => {
-            const Icon = item.icon;
-            const current = isCurrentPath(pathname, item.href);
-            return (
-              <Link
-                key={item.href}
-                href={item.href}
-                onClick={onClose}
-                data-testid={item.testId}
-                aria-current={current ? "page" : undefined}
-                className={`${linkClass} ${
-                  current
-                    ? "bg-[#F5F5F5] text-[#0A0A0A]"
-                    : "text-[#6B6B6B] hover:bg-[#F9F9F9] hover:text-[#0A0A0A]"
-                }`}
-              >
-                <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-                {t(item.labelKey)}
-              </Link>
-            );
-          })}
-        </nav>
-
-        <div className="my-2 h-px bg-[#F5F5F5]" aria-hidden="true" />
-
-        <button
-          type="button"
-          onClick={onLogout}
-          data-testid="user-nav-sign-out"
-          className="flex min-h-11 w-full items-center gap-3 rounded-xl px-3 text-[10px] font-bold uppercase tracking-widest text-red-600 transition-colors hover:bg-red-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 active:bg-red-100"
-        >
-          <ArrowRightStartOnRectangleIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
-          {t("signOut")}
-        </button>
-      </div>
-
-      {isDrawer && (
-        <p className="px-4 pb-2 text-center text-[11px] text-[#6B6B6B]">{t("swipeHint")}</p>
-      )}
-    </div>
-  );
-
-  if (!isDrawer) return panel;
-
-  if (typeof document === "undefined") return null;
-
-  return createPortal(
-    <div className="fixed inset-0 z-[80] flex items-end" data-testid="user-nav-overlay">
-      <div
-        className="absolute inset-0 bg-black/40 backdrop-blur-sm motion-reduce:backdrop-blur-none"
-        style={{ opacity: offset > 0 ? Math.max(0.12, 0.4 - offset / 500) : undefined }}
-        onClick={onClose}
-        data-testid="user-nav-backdrop"
-        aria-hidden="true"
-      />
-      {panel}
-    </div>,
-    document.body,
-  );
-}
-
 export default function UserNav() {
-  const t = useTranslations("userNav");
   const merchant = useMerchantMetadata();
   const logout = useMerchantLogout();
   const router = useRouter();
-  const pathname = usePathname();
-  const isDrawer = useDrawerViewport();
-  const [open, setOpen] = useState(false);
-  const rootRef = useRef<HTMLDivElement>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
-  const panelId = useId();
-
-  const close = useCallback(() => setOpen(false), []);
-
-  const handleLogout = useCallback(() => {
-    setOpen(false);
-    logout();
-    router.push("/login");
-  }, [logout, router]);
-
-  // Focus trap and Escape. Depends on the open variant so a resize rebinds
-  // the trap to the newly mounted panel. Escape always leaves the menu, so
-  // the trap is not a keyboard trap (WCAG 2.1.2).
-  useEffect(() => {
-    if (!open) return;
-
-    const previouslyFocused =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    panelRef.current?.focus();
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setOpen(false);
-        return;
-      }
-      if (event.key !== "Tab") return;
-
-      const panel = panelRef.current;
-      if (!panel) return;
-
-      const focusable = Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE));
-      if (focusable.length === 0) {
-        event.preventDefault();
-        panel.focus();
-        return;
-      }
-
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      const active = document.activeElement;
-      if (event.shiftKey && (active === first || active === panel)) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && (active === last || active === panel)) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
 
     document.addEventListener("keydown", handleKeyDown);
     return () => {
@@ -376,52 +70,96 @@ export default function UserNav() {
   const email = merchant.email.trim();
   const initials = accountInitials(merchant.business_name, merchant.email);
 
-  return (
-    <div className="relative" ref={rootRef} data-testid="user-nav">
-      <button
-        type="button"
-        onClick={() => setOpen((value) => !value)}
-        className="flex items-center gap-2 rounded-full border border-[#E8E8E8] bg-white p-1 pr-2 transition-all hover:border-[#0A0A0A] hover:shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0A0A0A] focus-visible:ring-offset-2 active:scale-[0.98] motion-reduce:transform-none sm:gap-3 sm:pr-3"
-        aria-label={t("openMenu")}
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        aria-controls={open ? panelId : undefined}
-        data-testid="user-nav-trigger"
-      >
-        <span
-          className="flex h-8 w-8 items-center justify-center rounded-full bg-[#0A0A0A] text-[10px] font-bold uppercase tracking-tighter text-white"
-          aria-hidden="true"
-        >
-          {initials}
-        </span>
-        <span className="hidden min-w-0 max-w-[10rem] flex-col items-start text-left sm:flex">
-          <span className="w-full truncate text-[10px] font-bold uppercase tracking-widest text-[#0A0A0A]">
-            {displayName}
-          </span>
-          {email ? (
-            <span className="w-full truncate text-[9px] font-medium text-[#6B6B6B]">{email}</span>
-          ) : null}
-        </span>
-        <ChevronDownIcon
-          className={`h-3.5 w-3.5 shrink-0 text-[#6B6B6B] transition-transform duration-200 motion-reduce:transition-none ${
-            open ? "rotate-180" : ""
-          }`}
-          aria-hidden="true"
-        />
-      </button>
+  // The accessible name contains the text shown on the button, in the same order
+  // (WCAG 2.5.3 Label in Name), and says what the button is for.
+  const visibleText = [merchant.business_name, merchant.email].filter(Boolean).join(" ");
 
-      {open && (
-        <AccountMenuDialog
-          variant={isDrawer ? "drawer" : "dropdown"}
-          panelId={panelId}
-          panelRef={panelRef}
-          displayName={displayName}
-          email={email}
-          pathname={pathname}
-          onClose={close}
-          onLogout={handleLogout}
-        />
-      )}
-    </div>
+  return (
+    <DropdownMenu.Root>
+      <DropdownMenu.Trigger asChild>
+        <button
+          type="button"
+          aria-label={`${visibleText}, account menu`}
+          className="flex items-center gap-3 rounded-full border border-[#E8E8E8] bg-white p-1 pr-4 transition-all hover:border-[#0A0A0A] hover:shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0A0A0A] focus-visible:ring-offset-2 active:scale-[0.98]"
+        >
+          <div
+            aria-hidden="true"
+            className="flex h-8 w-8 items-center justify-center rounded-full bg-[#0A0A0A] text-[10px] font-bold text-white uppercase tracking-tighter"
+          >
+            {initials}
+          </div>
+          <div className="hidden flex-col items-start text-left sm:flex">
+            <span className="text-[10px] font-bold uppercase tracking-widest text-[#0A0A0A]">
+              {merchant.business_name}
+            </span>
+            <span className="text-[9px] font-medium text-[#6B6B6B]">
+              {merchant.email}
+            </span>
+          </div>
+        </button>
+      </DropdownMenu.Trigger>
+
+      <DropdownMenu.Portal>
+        <DropdownMenu.Content
+          align="end"
+          sideOffset={12}
+          loop
+          className="z-50 w-56 origin-top-right rounded-2xl border border-[#E8E8E8] bg-white p-2 shadow-2xl animate-in fade-in zoom-in-95 duration-200 motion-reduce:animate-none"
+        >
+          <DropdownMenu.Label className="mb-1 border-b border-[#F5F5F5] px-3 py-2 sm:hidden">
+            <p className="text-[10px] font-bold uppercase tracking-widest text-[#0A0A0A] truncate">{merchant.business_name}</p>
+            <p className="text-[9px] font-medium text-[#6B6B6B] truncate">{merchant.email}</p>
+          </DropdownMenu.Label>
+
+          <DropdownMenu.Item asChild>
+            <Link
+              href="/dashboard"
+              className={`${ITEM} text-[#0A0A0A] bg-[#F5F5F5] data-[highlighted]:bg-[#E8E8E8]`}
+            >
+              <svg {...ICON_PROPS}>
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M4 6a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2V6zM14 6a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2V6zM4 16a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2v-2zM14 16a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2v-2z" />
+              </svg>
+              Dashboard
+            </Link>
+          </DropdownMenu.Item>
+
+          <DropdownMenu.Item asChild>
+            <Link
+              href="/settings"
+              className={`${ITEM} text-[#6B6B6B] data-[highlighted]:bg-[#F9F9F9] data-[highlighted]:text-[#0A0A0A]`}
+            >
+              <svg {...ICON_PROPS}>
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4" />
+              </svg>
+              Account Settings
+            </Link>
+          </DropdownMenu.Item>
+
+          <DropdownMenu.Item asChild>
+            <Link
+              href="/support"
+              className={`${ITEM} text-[#6B6B6B] data-[highlighted]:bg-[#F9F9F9] data-[highlighted]:text-[#0A0A0A]`}
+            >
+              <svg {...ICON_PROPS}>
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+              </svg>
+              Support Center
+            </Link>
+          </DropdownMenu.Item>
+
+          <DropdownMenu.Separator className="my-1 h-px bg-[#F5F5F5]" />
+
+          <DropdownMenu.Item
+            onSelect={handleLogout}
+            className={`${ITEM} text-red-600 data-[highlighted]:bg-red-50`}
+          >
+            <svg {...ICON_PROPS}>
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" />
+            </svg>
+            Sign Out
+          </DropdownMenu.Item>
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
   );
 }

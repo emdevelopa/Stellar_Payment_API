@@ -1,5 +1,8 @@
 import { dashboardMetricsCacheHitTotal, dashboardMetricsCacheMissTotal } from "./metrics.js";
 
+// Coalesce misses only within the same Redis client and cache key.
+const pendingLoads = new WeakMap();
+
 /**
  * Redis-backed read-through cache for the Admin Dashboard Service metrics
  * endpoints (summary/revenue/volume). These are aggregate queries over the
@@ -64,10 +67,22 @@ export async function setCachedDashboardMetrics(client, key, data) {
  */
 export async function readThroughDashboardCache(client, endpoint, key, loader) {
   const cached = await getCachedDashboardMetrics(client, endpoint, key);
-  if (cached) {
+  if (cached !== null) {
     return cached;
   }
-  const fresh = await loader();
-  await setCachedDashboardMetrics(client, key, fresh);
-  return fresh;
+  let pending = pendingLoads.get(client);
+  if (!pending) {
+    pending = new Map();
+    pendingLoads.set(client, pending);
+  }
+  if (!pending.has(key)) {
+    const load = (async () => {
+      const fresh = await loader();
+      await setCachedDashboardMetrics(client, key, fresh);
+      return fresh;
+    })();
+    pending.set(key, load);
+    load.finally(() => pending.delete(key)).catch(() => {});
+  }
+  return pending.get(key);
 }

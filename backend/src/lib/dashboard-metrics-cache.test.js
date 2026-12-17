@@ -104,6 +104,18 @@ describe("getCachedDashboardMetrics / setCachedDashboardMetrics", () => {
 });
 
 describe("readThroughDashboardCache", () => {
+  it("coalesces concurrent misses and permits a retry after a failed load", async () => {
+    const client = createFakeRedisClient();
+    const loader = vi.fn().mockRejectedValueOnce(new Error("db down")).mockResolvedValue({ total: 5 });
+    const first = await Promise.allSettled([
+      readThroughDashboardCache(client, "summary", "key", loader),
+      readThroughDashboardCache(client, "summary", "key", loader),
+    ]);
+    expect(first.map((result) => result.status)).toEqual(["rejected", "rejected"]);
+    expect(loader).toHaveBeenCalledTimes(1);
+    await expect(readThroughDashboardCache(client, "summary", "key", loader)).resolves.toEqual({ total: 5 });
+    expect(loader).toHaveBeenCalledTimes(2);
+  });
   it("calls the loader and caches its result on a miss", async () => {
     const client = createFakeRedisClient();
     const loader = vi.fn().mockResolvedValue({ total: 42 });

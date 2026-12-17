@@ -5,7 +5,10 @@
 
 const MAX_NESTING_DEPTH = 4;
 const MAX_STRING_LENGTH = 1000;
+const MAX_KEY_LENGTH = 128;
 const MAX_KEYS = 50;
+const MAX_ARRAY_LENGTH = 100;
+const MAX_PAYLOAD_BYTES = 65_536; // 64 KiB serialised
 
 // Keys that rewrite an object's prototype chain when assigned (issue #1447).
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -21,6 +24,9 @@ const DANGEROUS_PATTERNS = [
   /\$lt/gi,
   /\$regex/gi,
 ];
+
+// Only printable ASCII + common Unicode; rejects null bytes and control chars
+const SAFE_KEY_PATTERN = /^[\x20-\x7E -￿]+$/;
 
 /**
  * Check nesting depth of an object
@@ -75,12 +81,71 @@ function hasForbiddenKey(obj) {
   if (typeof obj !== 'object' || obj === null) {
     return false;
   }
+  if (Array.isArray(obj)) {
+    return obj.some(item => hasForbiddenKey(item));
+  }
   for (const key of Object.keys(obj)) {
     if (FORBIDDEN_KEYS.has(key) || hasForbiddenKey(obj[key])) {
       return true;
     }
   }
   return false;
+}
+
+/**
+ * Validate every key in the object tree for length and allowed characters.
+ * Returns the first offending key name, or null if all keys are clean.
+ */
+function findInvalidKey(obj) {
+  if (typeof obj !== 'object' || obj === null) return null;
+  if (Array.isArray(obj)) {
+    for (const item of obj) {
+      const bad = findInvalidKey(item);
+      if (bad !== null) return bad;
+    }
+    return null;
+  }
+  for (const key of Object.keys(obj)) {
+    if (key.length > MAX_KEY_LENGTH) return key;
+    if (!SAFE_KEY_PATTERN.test(key)) return key;
+    const bad = findInvalidKey(obj[key]);
+    if (bad !== null) return bad;
+  }
+  return null;
+}
+
+/**
+ * Validate array lengths throughout the object tree.
+ * Returns true if any array exceeds MAX_ARRAY_LENGTH.
+ */
+function hasOversizedArray(obj) {
+  if (typeof obj !== 'object' || obj === null) return false;
+  if (Array.isArray(obj)) {
+    if (obj.length > MAX_ARRAY_LENGTH) return true;
+    return obj.some(item => hasOversizedArray(item));
+  }
+  return Object.values(obj).some(v => hasOversizedArray(v));
+}
+
+/**
+ * Reject scalar leaf values that are not string, number, boolean, or null.
+ * Symbols, functions, and BigInts must never reach the database.
+ */
+function hasDisallowedType(obj) {
+  if (obj === null) return false;
+  const t = typeof obj;
+  if (t === 'boolean' || t === 'number') {
+    // Reject NaN and ±Infinity — they cannot round-trip through JSON.
+    if (t === 'number' && !Number.isFinite(obj)) return true;
+    return false;
+  }
+  if (t === 'string') return false;
+  if (t === 'object') {
+    if (Array.isArray(obj)) return obj.some(item => hasDisallowedType(item));
+    return Object.values(obj).some(v => hasDisallowedType(v));
+  }
+  // bigint, symbol, function, undefined
+  return true;
 }
 
 /**
@@ -154,6 +219,23 @@ export function validateMetadata(metadata) {
     };
   }
 
+  // Reject disallowed leaf types (functions, symbols, BigInt, NaN, Infinity)
+  if (hasDisallowedType(metadata)) {
+    return {
+      valid: false,
+      error: 'Metadata contains a value of a disallowed type (function, symbol, BigInt, NaN, or Infinity)'
+    };
+  }
+
+  // Enforce serialised payload size before any expensive traversal
+  const serialized = JSON.stringify(metadata);
+  if (Buffer.byteLength(serialized, 'utf8') > MAX_PAYLOAD_BYTES) {
+    return {
+      valid: false,
+      error: `Metadata payload exceeds the maximum serialised size of ${MAX_PAYLOAD_BYTES} bytes`
+    };
+  }
+
   // Check nesting depth
   const depth = getDepth(metadata);
   if (depth > MAX_NESTING_DEPTH) {
@@ -172,10 +254,27 @@ export function validateMetadata(metadata) {
     };
   }
 
+  // Check array lengths
+  if (hasOversizedArray(metadata)) {
+    return {
+      valid: false,
+      error: `Metadata contains an array that exceeds the maximum length of ${MAX_ARRAY_LENGTH}`
+    };
+  }
+
   if (hasForbiddenKey(metadata)) {
     return {
       valid: false,
       error: 'Metadata contains a forbidden key (__proto__, constructor or prototype)'
+    };
+  }
+
+  // Validate key names (length + charset)
+  const badKey = findInvalidKey(metadata);
+  if (badKey !== null) {
+    return {
+      valid: false,
+      error: `Metadata contains an invalid key: key length must not exceed ${MAX_KEY_LENGTH} and must only contain printable characters`
     };
   }
 
@@ -189,7 +288,7 @@ export function validateMetadata(metadata) {
  * Express middleware for sanitizing metadata in request body
  */
 export function sanitizeMetadataMiddleware(req, res, next) {
-  if (!req.body.metadata) {
+  if (!req.body || req.body.metadata === undefined) {
     return next();
   }
 

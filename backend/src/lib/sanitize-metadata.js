@@ -25,8 +25,33 @@ const DANGEROUS_PATTERNS = [
   /\$regex/gi,
 ];
 
-// Only printable ASCII + common Unicode; rejects null bytes and control chars
-const SAFE_KEY_PATTERN = /^[\x20-\x7E -￿]+$/;
+const MAX_DLQ_ENTRIES = 100;
+const metadataDeadLetterQueue = [];
+let recoveryRunning = false;
+
+function enqueueMetadataDeadLetter(metadata, error) {
+  if (metadataDeadLetterQueue.length >= MAX_DLQ_ENTRIES) metadataDeadLetterQueue.shift();
+  metadataDeadLetterQueue.push({ metadata, error: error instanceof Error ? error.message : String(error), attempts: 0, enqueuedAt: Date.now() });
+}
+
+export function getMetadataDeadLetterQueue() {
+  return metadataDeadLetterQueue.map((entry) => ({ ...entry }));
+}
+
+export async function recoverMetadataDeadLetters({ limit = MAX_DLQ_ENTRIES } = {}) {
+  if (recoveryRunning) return { recovered: 0, remaining: metadataDeadLetterQueue.length };
+  recoveryRunning = true;
+  let recovered = 0;
+  try {
+    for (let i = 0; i < Math.min(limit, metadataDeadLetterQueue.length); i++) {
+      const entry = metadataDeadLetterQueue[0];
+      entry.attempts += 1;
+      try { validateMetadata(entry.metadata); metadataDeadLetterQueue.shift(); recovered += 1; }
+      catch { metadataDeadLetterQueue.push(metadataDeadLetterQueue.shift()); }
+    }
+  } finally { recoveryRunning = false; }
+  return { recovered, remaining: metadataDeadLetterQueue.length };
+}
 
 /**
  * Check nesting depth of an object
@@ -292,7 +317,12 @@ export function sanitizeMetadataMiddleware(req, res, next) {
     return next();
   }
 
-  const result = validateMetadata(req.body.metadata);
+  let result;
+  try { result = validateMetadata(req.body.metadata); }
+  catch (error) {
+    enqueueMetadataDeadLetter(req.body.metadata, error);
+    return res.status(400).json({ error: 'Metadata could not be sanitized' });
+  }
 
   if (!result.valid) {
     return res.status(400).json({ error: result.error });

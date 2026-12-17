@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import express from "express";
 import request from "supertest";
 import { recaptchaMiddleware } from "../../src/lib/recaptcha.js";
+import { recaptchaVerificationsTotal } from "../../src/lib/metrics.js";
 
 function makeApp(envSecret) {
   const app = express();
@@ -67,6 +68,7 @@ describe("recaptchaMiddleware", () => {
   });
 
   it("passes through and attaches result when verification succeeds", async () => {
+    recaptchaVerificationsTotal.reset();
     vi.stubGlobal("fetch", async () => ({
       json: async () => ({ success: true, score: 0.9 }),
     }));
@@ -79,6 +81,9 @@ describe("recaptchaMiddleware", () => {
     expect(res.status).toBe(200);
     expect(res.body.ok).toBe(true);
     expect(res.body.recaptcha.success).toBe(true);
+    expect((await recaptchaVerificationsTotal.get()).values).toContainEqual(
+      expect.objectContaining({ labels: { outcome: "accepted" }, value: 1 }),
+    );
   });
 
   it("fails open (next()) when Google call throws a network error", async () => {

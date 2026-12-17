@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
 import rateLimit, { ipKeyGenerator } from "express-rate-limit";
+import { RedisStore } from "rate-limit-redis";
 
 const DEFAULT_CREATE_PAYMENT_RATE_LIMIT_MAX = 50;
 const DEFAULT_CREATE_PAYMENT_RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const CREATE_PAYMENT_RATE_LIMIT_ERROR =
   "Too many create payment requests, please try again later.";
+export const CREATE_PAYMENT_RATE_LIMIT_REDIS_PREFIX = "rl:create-payment:";
 
 function parsePositiveInteger(value, fallback) {
   if (value === undefined || value === null || value === "") {
@@ -34,7 +36,8 @@ export function getCreatePaymentRateLimitConfig(env = process.env) {
 }
 
 export function getCreatePaymentRateLimitKey(req) {
-  const apiKey = req.get?.("x-api-key")?.trim();
+  const headerKey = req.get?.("x-api-key");
+  const apiKey = typeof headerKey === "string" ? headerKey.trim() : "";
 
   if (apiKey) {
     return createHash("sha256").update(apiKey).digest("hex");
@@ -44,7 +47,7 @@ export function getCreatePaymentRateLimitKey(req) {
     return `merchant:${req.merchant.id}`;
   }
 
-  return ipKeyGenerator(req.ip);
+  return ipKeyGenerator(req.ip ?? req.socket?.remoteAddress ?? "unknown-ip");
 }
 
 export function getRetryAfterSeconds(resetTime, now = new Date(), windowMs = DEFAULT_CREATE_PAYMENT_RATE_LIMIT_WINDOW_MS) {
@@ -59,14 +62,25 @@ export function getRetryAfterSeconds(resetTime, now = new Date(), windowMs = DEF
 export function createCreatePaymentRateLimit({
   env = process.env,
   limiterFactory = rateLimit,
+  redisClient,
+  store,
+  StoreClass = RedisStore,
 } = {}) {
   const config = getCreatePaymentRateLimitConfig(env);
+  const rateLimitStore = store ?? (redisClient?.isOpen
+    ? new StoreClass({
+        sendCommand: (...args) => redisClient.sendCommand(args),
+        prefix: CREATE_PAYMENT_RATE_LIMIT_REDIS_PREFIX,
+      })
+    : undefined);
 
   return limiterFactory({
     windowMs: config.windowMs,
     max: config.max,
     standardHeaders: true,
     legacyHeaders: false,
+    store: rateLimitStore,
+    passOnStoreError: true,
     validate: { ip: false },
     keyGenerator: getCreatePaymentRateLimitKey,
     requestWasSuccessful(req, res) {

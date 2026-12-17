@@ -33,7 +33,8 @@
     "options": {
       "en": "English",
       "es": "Espanol",
-      "pt": "Portugues"
+      "pt": "Portugues",
+      "fr": "Frances"
     }
   },
   "nav": {
@@ -211,6 +212,11 @@
     "title": "Historial de pagos",
     "description": "Supervisa todas las transacciones entrantes y su estado de verificacion."
   },
+  "portfolioChart": {
+    "valueTitle": "Valor del portafolio",
+    "allocation": "Distribución",
+    "trend": "Tendencia"
+  },
   "recentPayments": {
     "missingApiKey": "No se encontro la clave API. Registrate o inicia sesion.",
     "fetchFailed": "No se pudieron obtener los pagos",
@@ -276,6 +282,8 @@
   },
   "walletSelector": {
     "chooseWallet": "Elige una billetera",
+    "connectWallet": "Conectar billetera",
+    "closeWalletSelector": "Cerrar selector de billetera",
     "description": "Conecta tu billetera Stellar para completar este pago.",
     "connecting": "Conectando...",
     "walletConnectWaiting": "Esperando la billetera...",
@@ -290,7 +298,19 @@
     "extensionNotFound": "No pudimos encontrar esa billetera en este dispositivo. Instala la extensión e inténtalo de nuevo.",
     "noAccountFound": "La billetera se conectó, pero no devolvió ninguna cuenta Stellar. Abre una cuenta Stellar en la billetera y vuelve a intentarlo.",
     "walletConnectFailed": "No pudimos completar la conexión con WalletConnect. Inténtalo de nuevo.",
-    "connectionFailed": "No pudimos conectar esa billetera en este momento. Inténtalo de nuevo."
+    "connectionFailed": "No pudimos conectar esa billetera en este momento. Inténtalo de nuevo.",
+    "networkFailure": "No se pudo contactar la red. Se revirtió la billetera elegida. Revisa tu conexión e inténtalo de nuevo.",
+    "networkFailureHint": "No se conectó ninguna billetera.",
+    "reverted": "Selección revertida",
+    "subtitleFreighter": "Billetera de extensión del navegador",
+    "subtitleXbull": "Extensión de navegador xBull",
+    "subtitleAlbedo": "Billetera web, sin extensión",
+    "subtitleWalletConnect": "Billeteras móviles y de escritorio",
+    "walletListLabel": "Billeteras disponibles",
+    "installFreighter": "¿No tienes Freighter? Instálala",
+    "opensNewTab": "(se abre en una pestaña nueva)",
+    "checkingAvailability": "Comprobando disponibilidad…",
+    "qrLabel": "Código QR de emparejamiento de WalletConnect"
   },
   "support": {
     "panelAriaLabel": "Panel de ayuda y soporte",
@@ -583,6 +603,23 @@
     "successDescription": "Tu verificacion KYC ha sido enviada y esta en revision.",
     "dash": "—"
   },
+  "network": {
+    "status": "Estado de la red",
+    "refresh": "Comprobar el estado de la red",
+    "latency": "Latencia",
+    "connection": "Conexión",
+    "error": "Error",
+    "lastChecked": "Última comprobación",
+    "online": "En línea",
+    "offline": "Sin conexión",
+    "slow": "Lenta",
+    "checking": "Comprobando...",
+    "connectionQuality": "Calidad de la conexión",
+    "excellent": "Excelente",
+    "good": "Buena",
+    "fair": "Regular",
+    "poor": "Deficiente"
+  },
   "darkModeTheme": {
     "loading": "Cargando configuracion del tema",
     "errorCleared": "Error eliminado. Intentando cambiar el tema.",
@@ -793,5 +830,21 @@
       "fromSyncLabel": "Actualizando fecha de inicio…",
       "toSyncLabel": "Actualizando fecha de fin…"
     }
+  },
+  "userNav": {
+    "openMenu": "Abrir menú de cuenta",
+    "closeMenu": "Cerrar menú de cuenta",
+    "menuTitle": "Cuenta",
+    "menuDescription": "Cuenta iniciada, organización y acciones de sesión.",
+    "organization": "Organización",
+    "sessionNavigation": "Navegación de sesión",
+    "dashboard": "Panel",
+    "accountSettings": "Configuración de la cuenta",
+    "supportCenter": "Centro de soporte",
+    "signOut": "Cerrar sesión",
+    "swipeHint": "Desliza hacia abajo para cerrar"
+  },
+  "dashboardShell": {
+    "openNavigationMenu": "Abrir menú de navegación"
   }
 }

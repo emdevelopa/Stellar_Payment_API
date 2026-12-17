@@ -1,4 +1,7 @@
-import { dashboardMetricsCacheHitTotal, dashboardMetricsCacheMissTotal } from "./metrics.js";
+import { dashboardMetricsCacheHitTotal, dashboardMetricsCacheMissTotal, dashboardMetricsCacheOperationsTotal } from "./metrics.js";
+
+// Coalesce misses only within the same Redis client and cache key.
+const pendingLoads = new WeakMap();
 
 /**
  * Redis-backed read-through cache for the Admin Dashboard Service metrics
@@ -34,12 +37,16 @@ export async function getCachedDashboardMetrics(client, endpoint, key) {
   try {
     const raw = await client.get(key);
     if (!raw) {
+      dashboardMetricsCacheOperationsTotal.inc({ operation: "get", outcome: "miss" });
       dashboardMetricsCacheMissTotal.inc({ endpoint });
       return null;
     }
+    const value = JSON.parse(raw);
     dashboardMetricsCacheHitTotal.inc({ endpoint });
-    return JSON.parse(raw);
+    dashboardMetricsCacheOperationsTotal.inc({ operation: "get", outcome: "hit" });
+    return value;
   } catch (err) {
+    dashboardMetricsCacheOperationsTotal.inc({ operation: "get", outcome: "error" });
     console.error(`Redis GET error (dashboard:${endpoint}):`, err.message);
     dashboardMetricsCacheMissTotal.inc({ endpoint });
     return null;
@@ -52,7 +59,9 @@ export async function setCachedDashboardMetrics(client, key, data) {
     await client.set(key, JSON.stringify(data), {
       EX: DASHBOARD_METRICS_CACHE_TTL_SECONDS,
     });
+    dashboardMetricsCacheOperationsTotal.inc({ operation: "set", outcome: "success" });
   } catch (err) {
+    dashboardMetricsCacheOperationsTotal.inc({ operation: "set", outcome: "error" });
     console.error("Redis SET error (dashboard metrics):", err.message);
   }
 }
@@ -64,10 +73,22 @@ export async function setCachedDashboardMetrics(client, key, data) {
  */
 export async function readThroughDashboardCache(client, endpoint, key, loader) {
   const cached = await getCachedDashboardMetrics(client, endpoint, key);
-  if (cached) {
+  if (cached !== null) {
     return cached;
   }
-  const fresh = await loader();
-  await setCachedDashboardMetrics(client, key, fresh);
-  return fresh;
+  let pending = pendingLoads.get(client);
+  if (!pending) {
+    pending = new Map();
+    pendingLoads.set(client, pending);
+  }
+  if (!pending.has(key)) {
+    const load = (async () => {
+      const fresh = await loader();
+      await setCachedDashboardMetrics(client, key, fresh);
+      return fresh;
+    })();
+    pending.set(key, load);
+    load.finally(() => pending.delete(key)).catch(() => {});
+  }
+  return pending.get(key);
 }

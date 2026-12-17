@@ -600,6 +600,12 @@ export const dashboardMetricsCacheMissTotal = new client.Counter({
   labelNames: ["endpoint"],
 });
 
+export const dashboardMetricsCacheOperationsTotal = new client.Counter({
+  name: "dashboard_metrics_cache_operations_total",
+  help: "Dashboard metrics cache operation outcomes",
+  labelNames: ["operation", "outcome"],
+});
+
 /**
  * Webhook Event Dispatcher Cache Metrics (Issue #1100)
  */
@@ -890,6 +896,30 @@ export const horizonClientOperationSuccessRate = new client.Gauge({
   labelNames: ["operation"],
 });
 
+// Retry Manager alert metrics and health telemetry (Issue #1438)
+export const horizonClientRetryExhausted = new client.Counter({
+  name: "horizon_client_retry_exhausted_total",
+  help: "Horizon client operations that failed after exhausting every retry",
+  labelNames: ["operation", "error_type"],
+});
+
+export const horizonClientConsecutiveFailures = new client.Gauge({
+  name: "horizon_client_consecutive_failures",
+  help: "Consecutive infrastructure failures per Horizon client operation (reset on success)",
+  labelNames: ["operation"],
+});
+
+export const horizonClientLastSuccessTimestamp = new client.Gauge({
+  name: "horizon_client_last_success_timestamp_seconds",
+  help: "Unix timestamp of the last successful Horizon client operation",
+  labelNames: ["operation"],
+});
+
+export const horizonClientHealthState = new client.Gauge({
+  name: "horizon_client_health_state",
+  help: "Horizon client retry manager health (0=healthy, 1=degraded, 2=unhealthy)",
+});
+
 export const paymentMatchingOperations = new client.Counter({
   name: "payment_matching_operations_total",
   help: "Total number of payment matching operations",
@@ -1066,6 +1096,7 @@ register.registerMetric(dashboardMetricsRequestDuration);
 register.registerMetric(dashboardMetricsErrorsTotal);
 register.registerMetric(dashboardMetricsCacheHitTotal);
 register.registerMetric(dashboardMetricsCacheMissTotal);
+register.registerMetric(dashboardMetricsCacheOperationsTotal);
 register.registerMetric(webhookEventCacheHitTotal);
 register.registerMetric(webhookEventCacheMissTotal);
 register.registerMetric(webhookEventCacheSize);
@@ -1111,6 +1142,10 @@ register.registerMetric(horizonClientSerializationErrors);
 register.registerMetric(horizonClientRateLimitWaitTime);
 register.registerMetric(horizonClientThroughput);
 register.registerMetric(horizonClientOperationSuccessRate);
+register.registerMetric(horizonClientRetryExhausted);
+register.registerMetric(horizonClientConsecutiveFailures);
+register.registerMetric(horizonClientLastSuccessTimestamp);
+register.registerMetric(horizonClientHealthState);
 register.registerMetric(paymentMatchingOperations);
 register.registerMetric(paymentMatchingErrors);
 register.registerMetric(signatureVerificationOperations);
@@ -1167,3 +1202,11 @@ export const idempotencyOrphanedCompletionsTotal = new client.Counter({
 register.registerMetric(idempotencyRequestsTotal);
 register.registerMetric(idempotencyLockDuration);
 register.registerMetric(idempotencyOrphanedCompletionsTotal);
+
+// Fixed outcome labels avoid exposing tokens, client IPs or metadata.
+export const recaptchaVerificationsTotal = new client.Counter({
+  name: "recaptcha_verifications_total",
+  help: "reCAPTCHA middleware verification outcomes",
+  labelNames: ["outcome"],
+});
+register.registerMetric(recaptchaVerificationsTotal);

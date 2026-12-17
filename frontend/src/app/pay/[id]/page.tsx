@@ -14,14 +14,16 @@ import {
   didWalletAccountSwitch,
   sortSupportedAssetsByBalance,
 } from "@/lib/checkout-balance-sync";
-import { createReceiptPdf } from "@/lib/receipt-pdf";
-import CheckoutQrModal from "@/components/CheckoutQrModal";
+import dynamic from "next/dynamic";
+import LazyQRCodeSVG from "@/components/LazyQRCodeSVG";
+// Only needed once the payer opens it, so it is not part of the first load (#1852).
+const CheckoutQrModal = dynamic(() => import("@/components/CheckoutQrModal"), { ssr: false });
 import CopyButton from "@/components/CopyButton";
 import WalletSelector from "@/components/WalletSelector";
+import WalletSelectorDrawer from "@/components/WalletSelectorDrawer";
 import { toast } from "sonner";
 import Skeleton, { SkeletonTheme } from "react-loading-skeleton";
 import "react-loading-skeleton/dist/skeleton.css";
-import { QRCodeSVG } from "qrcode.react";
 import { localeToLanguageTag } from "@/i18n/config";
 import { useCheckoutPresence } from "@/lib/useCheckoutPresence";
 import { Modal } from "@/components/ui/Modal";
@@ -333,16 +335,30 @@ export default function PaymentPage() {
 
   const handleDownloadReceipt = async () => {
     if (!payment) return;
+    // Code-split: the PDF builder is only fetched when a receipt is requested.
+    let downloadReceiptPdf: typeof import("@/lib/receipt-pdf").downloadReceiptPdf;
+    setIsDownloadingReceipt(true); setActionError(null);
     try {
-      setIsDownloadingReceipt(true); setActionError(null);
-      const blob = createReceiptPdf({ merchantName: branding?.merchant_name, paymentId: payment.id, amount: payment.amount.toLocaleString(locale, { minimumFractionDigits: 0, maximumFractionDigits: 7 }), asset: payment.asset.toUpperCase(), status: t(`status.${payment.status.toLowerCase()}`), date: new Date(payment.created_at).toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" }), recipient: payment.recipient, transactionHash: payment.tx_id ?? t("receiptHashUnavailable"), description: payment.description });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a"); a.href = url; a.download = buildReceiptFilename(payment.id);
-      document.body.appendChild(a); a.click(); a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      toast.success(t("receiptDownloaded"));
-    } catch { const msg = t("receiptDownloadFailed"); setActionError(msg); toast.error(msg); }
-    finally { setIsDownloadingReceipt(false); }
+      ({ downloadReceiptPdf } = await import("@/lib/receipt-pdf"));
+    } catch {
+      // Chunk failed to load (offline / flaky network): roll back and offer a retry.
+      const msg = t("receiptDownloadFailed");
+      setIsDownloadingReceipt(false); setActionError(msg);
+      toast.error(msg, { action: { label: "Retry", onClick: () => { void handleDownloadReceipt(); } } });
+      return;
+    }
+    await downloadReceiptPdf(
+      { merchantName: branding?.merchant_name, paymentId: payment.id, amount: payment.amount.toLocaleString(locale, { minimumFractionDigits: 0, maximumFractionDigits: 7 }), asset: payment.asset.toUpperCase(), status: t(`status.${payment.status.toLowerCase()}`), date: new Date(payment.created_at).toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" }), recipient: payment.recipient, transactionHash: payment.tx_id ?? t("receiptHashUnavailable"), description: payment.description },
+      buildReceiptFilename(payment.id),
+      {
+        onRollback: () => {
+          const msg = t("receiptDownloadFailed");
+          setIsDownloadingReceipt(false); setActionError(msg);
+          toast.error(msg, { action: { label: "Retry", onClick: () => { void handleDownloadReceipt(); } } });
+        },
+        onSuccess: () => { setIsDownloadingReceipt(false); toast.success(t("receiptDownloaded")); },
+      },
+    );
   };
 
   if (loading) return <LoadingSkeleton />;
@@ -481,7 +497,7 @@ export default function PaymentPage() {
                 <DetailRow label={t("scanToPay")}>
                   <div className="flex items-center gap-4 rounded-xl border border-[#E8E8E8] bg-[#F9F9F9] p-4">
                     <div className="rounded-lg border border-[#E8E8E8] bg-white p-2 shrink-0 transition-transform hover:scale-105 active:scale-95 duration-200">
-                      <QRCodeSVG
+                      <LazyQRCodeSVG
                         value={paymentIntentUri}
                         size={256}
                         level="H"
@@ -605,7 +621,15 @@ export default function PaymentPage() {
                       </button>
                     </>
                   ) : (
-                    <WalletSelector networkPassphrase={process.env.NEXT_PUBLIC_NETWORK_PASSPHRASE ?? "Test SDF Network ; September 2015"} onConnected={() => { }} />
+                    <>
+                      {/* Phones get a "Connect wallet" button that opens a drawer; from sm up the picker stays inline. */}
+                      <div className="sm:hidden">
+                        <WalletSelectorDrawer networkPassphrase={process.env.NEXT_PUBLIC_NETWORK_PASSPHRASE ?? "Test SDF Network ; September 2015"} onConnected={() => { }} />
+                      </div>
+                      <div className="hidden sm:block">
+                        <WalletSelector networkPassphrase={process.env.NEXT_PUBLIC_NETWORK_PASSPHRASE ?? "Test SDF Network ; September 2015"} onConnected={() => { }} />
+                      </div>
+                    </>
                   )}
                 </div>
               )}
@@ -660,7 +684,9 @@ export default function PaymentPage() {
         </div>
       </main>
 
-      <CheckoutQrModal isOpen={showQrModal} onClose={() => setShowQrModal(false)} qrValue={paymentIntentUri} paymentId={payment.id} />
+      {showQrModal && (
+        <CheckoutQrModal isOpen onClose={() => setShowQrModal(false)} qrValue={paymentIntentUri} paymentId={payment.id} />
+      )}
 
       <Modal isOpen={isPayModalOpen} onClose={() => { if (!isProcessing) setIsPayModalOpen(false); }} title={t("reviewPaymentTitle")}>
         <div className="flex flex-col gap-4">

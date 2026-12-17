@@ -24,6 +24,11 @@ import { generateCacheKey, QueryCache, cachedQuery, invalidateTableCache } from 
 
 describe("Query Cache (Issue #760)", () => {
   describe("generateCacheKey", () => {
+    it("rejects invalid parameters and queries before constructing cache keys", () => {
+      expect(() => generateCacheKey("SELECT 1", {})).toThrow(/array/);
+      expect(() => generateCacheKey("   ", [])).toThrow(/non-empty/);
+      expect(() => generateCacheKey("SELECT\0 1", [])).toThrow(/non-empty/);
+    });
     it("produces a hex string", () => {
       const key = generateCacheKey("SELECT 1");
       expect(key).toMatch(/^[a-f0-9]{64}$/);
@@ -138,6 +143,33 @@ describe("Query Cache (Issue #760)", () => {
   });
 
   describe("cachedQuery", () => {
+    it("does not cache or reuse an in-flight result after invalidation", async () => {
+      const sql = "SELECT * FROM invalidate_race WHERE id = $1";
+      let finishOld;
+      const old = new Promise((resolve) => { finishOld = resolve; });
+      const queryFn = vi.fn().mockReturnValueOnce(old).mockResolvedValue({ rows: ["new"] });
+      const first = cachedQuery(sql, [1], { label: "race" }, queryFn);
+      invalidateTableCache("invalidate_race");
+      await expect(cachedQuery(sql, [1], { label: "race" }, queryFn)).resolves.toEqual({ rows: ["new"] });
+      finishOld({ rows: ["old"] });
+      await first;
+      await expect(cachedQuery(sql, [1], { label: "race" }, queryFn)).resolves.toEqual({ rows: ["new"] });
+      expect(queryFn).toHaveBeenCalledTimes(2);
+    });
+    it("shares a failing in-flight query and retries instead of caching the error", async () => {
+      const sql = "SELECT * FROM concurrency_recovery WHERE id = $1";
+      let rejectQuery;
+      const first = new Promise((_, reject) => { rejectQuery = reject; });
+      const queryFn = vi.fn().mockReturnValueOnce(first).mockResolvedValue({ rows: [{ id: 5 }] });
+      const left = cachedQuery(sql, [5], { label: "test" }, queryFn);
+      const right = cachedQuery(sql, [5], { label: "test" }, queryFn);
+      const settled = Promise.allSettled([left, right]);
+      rejectQuery(new Error("connection lost"));
+      expect((await settled).map((result) => result.status)).toEqual(["rejected", "rejected"]);
+      expect(queryFn).toHaveBeenCalledTimes(1);
+      await expect(cachedQuery(sql, [5], { label: "test" }, queryFn)).resolves.toEqual({ rows: [{ id: 5 }] });
+      expect(queryFn).toHaveBeenCalledTimes(2);
+    });
     it("calls queryFn for non-SELECT queries", async () => {
       const queryFn = vi.fn().mockResolvedValue({ rows: [], rowCount: 0 });
       await cachedQuery("INSERT INTO t VALUES ($1)", [1], {}, queryFn, { useCache: true });

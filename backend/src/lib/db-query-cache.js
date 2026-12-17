@@ -41,8 +41,11 @@ export function generateCacheKey(text, values = []) {
   // directly, so a null/undefined query text (e.g. a caller building the
   // query dynamically and forgetting a branch) threw a null pointer
   // exception here instead of a clear, catchable error.
-  if (typeof text !== "string" || text.length === 0) {
+  if (typeof text !== "string" || text.trim().length === 0 || text.includes("\0")) {
     throw new TypeError("generateCacheKey requires a non-empty query string");
+  }
+  if (!Array.isArray(values)) {
+    throw new TypeError("generateCacheKey requires an array of query parameters");
   }
   const normalized = text.replace(/\s+/g, " ").trim();
   const payload = JSON.stringify({ q: normalized, v: values });
@@ -57,9 +60,10 @@ export class QueryCache {
     maxEntries = DEFAULT_MAX_ENTRIES,
     ttlMs = DEFAULT_TTL_MS,
   } = {}) {
-    this.maxEntries = maxEntries;
-    this.ttlMs = ttlMs;
+    this.maxEntries = Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : DEFAULT_MAX_ENTRIES;
+    this.ttlMs = Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : DEFAULT_TTL_MS;
     this.cache = new Map(); // insertion-order for LRU
+    this.generation = 0;
   }
 
   /**
@@ -120,6 +124,7 @@ export class QueryCache {
    * Useful after writes that affect a table.
    */
   invalidateByPrefix(prefix) {
+    this.generation++;
     let invalidated = 0;
     for (const key of this.cache.keys()) {
       if (key.startsWith(prefix)) {
@@ -138,6 +143,7 @@ export class QueryCache {
    * Clear all cached entries.
    */
   clear() {
+    this.generation++;
     const size = this.cache.size;
     this.cache.clear();
     queryCacheSize.set(0);
@@ -182,8 +188,11 @@ export async function cachedQuery(
   // String.prototype methods on it, which previously threw a null pointer
   // exception ("Cannot read properties of undefined") instead of a
   // descriptive error.
-  if (typeof text !== "string" || text.length === 0) {
+  if (typeof text !== "string" || text.trim().length === 0 || text.includes("\0")) {
     throw new TypeError("cachedQuery requires a non-empty query string");
+  }
+  if (!Array.isArray(values)) {
+    throw new TypeError("cachedQuery requires an array of query parameters");
   }
 
   // Only cache SELECT queries
@@ -192,6 +201,8 @@ export async function cachedQuery(
   }
 
   const cacheKey = generateCacheKey(text, values);
+  const generation = queryCache.generation;
+  const inFlightKey = `${generation}:${cacheKey}`;
   const cached = queryCache.get(cacheKey);
 
   if (cached) {
@@ -199,23 +210,27 @@ export async function cachedQuery(
     return cached;
   }
 
-  if (_inFlightQueries.has(cacheKey)) {
+  if (_inFlightQueries.has(inFlightKey)) {
     logger.debug({ label: options.label, cacheKey }, "Query cache hit (in-flight)");
-    return _inFlightQueries.get(cacheKey).then((res) => structuredClone(res));
+    return _inFlightQueries.get(inFlightKey).then((res) => structuredClone(res));
   }
 
-  const promise = queryFn(text, values, options)
+  const promise = Promise.resolve().then(() => queryFn(text, values, options))
     .then((result) => {
-      queryCache.set(cacheKey, result);
-      _inFlightQueries.delete(cacheKey);
+      if (queryCache.generation === generation) queryCache.set(cacheKey, result);
+      _inFlightQueries.delete(inFlightKey);
       return structuredClone(result);
     })
     .catch((err) => {
-      _inFlightQueries.delete(cacheKey);
+      _inFlightQueries.delete(inFlightKey);
       throw err;
+    }).finally(() => {
+      // Only remove this generation. A caller may have started a replacement
+      // after an explicit invalidation while this query was settling.
+      if (_inFlightQueries.get(cacheKey) === promise) _inFlightQueries.delete(cacheKey);
     });
 
-  _inFlightQueries.set(cacheKey, promise);
+  _inFlightQueries.set(inFlightKey, promise);
 
   return promise;
 }

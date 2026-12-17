@@ -20,7 +20,7 @@
  *     so a hanging Google response cannot stall the event loop indefinitely.
  */
 
-import { logger } from "./logger.js";
+import { recaptchaVerificationsTotal } from "./metrics.js";
 
 const GOOGLE_VERIFY_URL = "https://www.google.com/recaptcha/api/siteverify";
 
@@ -173,7 +173,8 @@ export function recaptchaMiddleware() {
   return async (req, res, next) => {
     const token = req.body?.["g-recaptcha-response"];
 
-    if (!token || typeof token !== "string" || token.trim() === "") {
+    if (!token) {
+      recaptchaVerificationsTotal.inc({ outcome: "missing" });
       return res.status(400).json({
         error: "reCAPTCHA token required",
         code: "RECAPTCHA_MISSING",
@@ -209,6 +210,7 @@ export function recaptchaMiddleware() {
       const result = await verifyCaptchaToken(secret, token, remoteip);
 
       if (!result.success) {
+        recaptchaVerificationsTotal.inc({ outcome: "rejected" });
         const codes = result["error-codes"] ?? [];
         return res.status(403).json({
           error: "reCAPTCHA verification failed",
@@ -219,6 +221,7 @@ export function recaptchaMiddleware() {
 
       // reCAPTCHA v3 returns a score; v2 does not.
       if (typeof result.score === "number" && result.score < minScore) {
+        recaptchaVerificationsTotal.inc({ outcome: "low_score" });
         return res.status(403).json({
           error: "reCAPTCHA score too low",
           code: "RECAPTCHA_SCORE_LOW",
@@ -228,9 +231,12 @@ export function recaptchaMiddleware() {
 
       // Attach the verification result for downstream handlers.
       req.recaptcha = result;
+      recaptchaVerificationsTotal.inc({ outcome: "accepted" });
       return next();
     } catch (err) {
       // Network / timeout failure: fail open with a warning so a Google
+      recaptchaVerificationsTotal.inc({ outcome: "error" });
+      // Network or parse failure: fail open with a warning so a Google
       // outage never blocks legitimate payments.
       logger.warn({ err: err.message }, "reCAPTCHA verification error (failing open)");
       req.recaptcha = { success: true, error: err.message };

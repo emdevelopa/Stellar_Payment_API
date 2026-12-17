@@ -1,4 +1,4 @@
-import { dashboardMetricsCacheHitTotal, dashboardMetricsCacheMissTotal } from "./metrics.js";
+import { dashboardMetricsCacheHitTotal, dashboardMetricsCacheMissTotal, dashboardMetricsCacheOperationsTotal } from "./metrics.js";
 
 /**
  * Redis-backed read-through cache for the Admin Dashboard Service metrics
@@ -34,12 +34,16 @@ export async function getCachedDashboardMetrics(client, endpoint, key) {
   try {
     const raw = await client.get(key);
     if (!raw) {
+      dashboardMetricsCacheOperationsTotal.inc({ operation: "get", outcome: "miss" });
       dashboardMetricsCacheMissTotal.inc({ endpoint });
       return null;
     }
+    const value = JSON.parse(raw);
     dashboardMetricsCacheHitTotal.inc({ endpoint });
-    return JSON.parse(raw);
+    dashboardMetricsCacheOperationsTotal.inc({ operation: "get", outcome: "hit" });
+    return value;
   } catch (err) {
+    dashboardMetricsCacheOperationsTotal.inc({ operation: "get", outcome: "error" });
     console.error(`Redis GET error (dashboard:${endpoint}):`, err.message);
     dashboardMetricsCacheMissTotal.inc({ endpoint });
     return null;
@@ -52,7 +56,9 @@ export async function setCachedDashboardMetrics(client, key, data) {
     await client.set(key, JSON.stringify(data), {
       EX: DASHBOARD_METRICS_CACHE_TTL_SECONDS,
     });
+    dashboardMetricsCacheOperationsTotal.inc({ operation: "set", outcome: "success" });
   } catch (err) {
+    dashboardMetricsCacheOperationsTotal.inc({ operation: "set", outcome: "error" });
     console.error("Redis SET error (dashboard metrics):", err.message);
   }
 }

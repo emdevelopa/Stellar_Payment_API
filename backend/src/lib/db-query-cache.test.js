@@ -24,6 +24,11 @@ import { generateCacheKey, QueryCache, cachedQuery, invalidateTableCache } from 
 
 describe("Query Cache (Issue #760)", () => {
   describe("generateCacheKey", () => {
+    it("rejects invalid parameters and queries before constructing cache keys", () => {
+      expect(() => generateCacheKey("SELECT 1", {})).toThrow(/array/);
+      expect(() => generateCacheKey("   ", [])).toThrow(/non-empty/);
+      expect(() => generateCacheKey("SELECT\0 1", [])).toThrow(/non-empty/);
+    });
     it("produces a hex string", () => {
       const key = generateCacheKey("SELECT 1");
       expect(key).toMatch(/^[a-f0-9]{64}$/);

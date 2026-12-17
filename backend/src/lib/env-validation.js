@@ -28,6 +28,20 @@ function validateEnvironmentVariables() {
     process.exit(1);
   }
 
+  try {
+    const url = new URL(process.env.SUPABASE_URL);
+    if (url.protocol !== 'https:') throw new Error('SUPABASE_URL must use https');
+    new URL(process.env.REDIS_URL);
+  } catch (error) {
+    console.error(`❌ Invalid service URL: ${error.message}`);
+    process.exit(1);
+  }
+
+  if (process.env.SUPABASE_SERVICE_ROLE_KEY.length < 20) {
+    console.error('❌ SUPABASE_SERVICE_ROLE_KEY is too short.');
+    process.exit(1);
+  }
+
   const optionalPositiveIntegers = [
     'CREATE_PAYMENT_RATE_LIMIT_MAX',
     'CREATE_PAYMENT_RATE_LIMIT_WINDOW_MS',

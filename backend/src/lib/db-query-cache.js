@@ -60,8 +60,8 @@ export class QueryCache {
     maxEntries = DEFAULT_MAX_ENTRIES,
     ttlMs = DEFAULT_TTL_MS,
   } = {}) {
-    this.maxEntries = maxEntries;
-    this.ttlMs = ttlMs;
+    this.maxEntries = Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : DEFAULT_MAX_ENTRIES;
+    this.ttlMs = Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : DEFAULT_TTL_MS;
     this.cache = new Map(); // insertion-order for LRU
     this.generation = 0;
   }
@@ -215,7 +215,7 @@ export async function cachedQuery(
     return _inFlightQueries.get(inFlightKey).then((res) => structuredClone(res));
   }
 
-  const promise = queryFn(text, values, options)
+  const promise = Promise.resolve().then(() => queryFn(text, values, options))
     .then((result) => {
       if (queryCache.generation === generation) queryCache.set(cacheKey, result);
       _inFlightQueries.delete(inFlightKey);
@@ -224,6 +224,10 @@ export async function cachedQuery(
     .catch((err) => {
       _inFlightQueries.delete(inFlightKey);
       throw err;
+    }).finally(() => {
+      // Only remove this generation. A caller may have started a replacement
+      // after an explicit invalidation while this query was settling.
+      if (_inFlightQueries.get(cacheKey) === promise) _inFlightQueries.delete(cacheKey);
     });
 
   _inFlightQueries.set(inFlightKey, promise);

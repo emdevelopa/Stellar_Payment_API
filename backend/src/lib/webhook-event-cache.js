@@ -27,6 +27,85 @@ const DEFAULT_MAX_ENTRIES = 10000;
 const DEDUPLICATION_WINDOW = 86400000;
 const MAX_RETRY_ATTEMPTS = 5;
 
+// Input validation constants
+const MAX_MERCHANT_ID_LENGTH = 128;
+const MAX_EVENT_TYPE_LENGTH = 64;
+const MAX_PAYMENT_ID_LENGTH = 128;
+const MAX_WEBHOOK_URL_LENGTH = 2048;
+const MAX_PAYLOAD_BYTES = 1_048_576; // 1 MiB
+const SAFE_STRING_PATTERN = /^[\w\-.:@/]+$/;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function assertNonEmptyString(value, name) {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new TypeError(`${name} must be a non-empty string`);
+  }
+}
+
+function sanitizeMerchantId(merchantId) {
+  assertNonEmptyString(merchantId, "merchantId");
+  if (merchantId.length > MAX_MERCHANT_ID_LENGTH) {
+    throw new RangeError(`merchantId exceeds maximum length of ${MAX_MERCHANT_ID_LENGTH}`);
+  }
+  if (!SAFE_STRING_PATTERN.test(merchantId)) {
+    throw new TypeError(`merchantId contains disallowed characters`);
+  }
+  return merchantId.trim();
+}
+
+function sanitizeEventType(eventType) {
+  assertNonEmptyString(eventType, "eventType");
+  if (eventType.length > MAX_EVENT_TYPE_LENGTH) {
+    throw new RangeError(`eventType exceeds maximum length of ${MAX_EVENT_TYPE_LENGTH}`);
+  }
+  if (!SAFE_STRING_PATTERN.test(eventType)) {
+    throw new TypeError(`eventType contains disallowed characters`);
+  }
+  return eventType.trim();
+}
+
+function sanitizePaymentId(paymentId) {
+  assertNonEmptyString(paymentId, "paymentId");
+  if (paymentId.length > MAX_PAYMENT_ID_LENGTH) {
+    throw new RangeError(`paymentId exceeds maximum length of ${MAX_PAYMENT_ID_LENGTH}`);
+  }
+  if (!SAFE_STRING_PATTERN.test(paymentId) && !UUID_PATTERN.test(paymentId)) {
+    throw new TypeError(`paymentId contains disallowed characters`);
+  }
+  return paymentId.trim();
+}
+
+function sanitizeWebhookUrl(webhookUrl) {
+  assertNonEmptyString(webhookUrl, "webhookUrl");
+  if (webhookUrl.length > MAX_WEBHOOK_URL_LENGTH) {
+    throw new RangeError(`webhookUrl exceeds maximum length of ${MAX_WEBHOOK_URL_LENGTH}`);
+  }
+  let parsed;
+  try {
+    parsed = new URL(webhookUrl);
+  } catch {
+    throw new TypeError(`webhookUrl is not a valid URL`);
+  }
+  if (!["https:", "http:"].includes(parsed.protocol)) {
+    throw new TypeError(`webhookUrl must use http or https`);
+  }
+  return webhookUrl.trim();
+}
+
+function validatePayload(payload) {
+  if (payload === null || payload === undefined) {
+    throw new TypeError(`payload must not be null or undefined`);
+  }
+  if (typeof payload !== "object") {
+    throw new TypeError(`payload must be an object`);
+  }
+  const serialized = JSON.stringify(payload);
+  if (Buffer.byteLength(serialized, "utf8") > MAX_PAYLOAD_BYTES) {
+    throw new RangeError(`payload exceeds maximum size of ${MAX_PAYLOAD_BYTES} bytes`);
+  }
+  return payload;
+}
+
 class WebhookEventCache {
   constructor(options = {}) {
     this.ttl = options.ttl || DEFAULT_CACHE_TTL;
@@ -38,6 +117,9 @@ class WebhookEventCache {
   }
 
   generateEventKey(merchantId, eventType, paymentId) {
+    merchantId = sanitizeMerchantId(merchantId);
+    eventType = sanitizeEventType(eventType);
+    paymentId = sanitizePaymentId(paymentId);
     return `${merchantId}:${eventType}:${paymentId}`;
   }
 
@@ -46,6 +128,8 @@ class WebhookEventCache {
   }
 
   generateDeduplicationKey(merchantId, webhookUrl, payloadHash) {
+    merchantId = sanitizeMerchantId(merchantId);
+    webhookUrl = sanitizeWebhookUrl(webhookUrl);
     return `${merchantId}:${webhookUrl}:${payloadHash}`;
   }
 
@@ -68,6 +152,7 @@ class WebhookEventCache {
   }
 
   setPayload(merchantId, eventType, paymentId, payload) {
+    validatePayload(payload);
     const key = this.generateEventKey(merchantId, eventType, paymentId);
 
     if (this.payloadCache.size >= this.maxEntries) {
@@ -152,6 +237,10 @@ class WebhookEventCache {
   }
 
   cacheSubscriptions(merchantId, subscriptions) {
+    merchantId = sanitizeMerchantId(merchantId);
+    if (!Array.isArray(subscriptions)) {
+      throw new TypeError(`subscriptions must be an array`);
+    }
     const key = `subscriptions:${merchantId}`;
     this.merchantSubscriptions.set(key, {
       subscriptions,
@@ -165,6 +254,7 @@ class WebhookEventCache {
   }
 
   getSubscriptions(merchantId) {
+    merchantId = sanitizeMerchantId(merchantId);
     const key = `subscriptions:${merchantId}`;
     const cached = this.merchantSubscriptions.get(key);
 

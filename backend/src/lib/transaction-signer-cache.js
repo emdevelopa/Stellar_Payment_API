@@ -331,6 +331,8 @@ let _cacheInstance = null;
 export function getTransactionSignerCache(options = {}) {
   if (!_cacheInstance) {
     _cacheInstance = new TransactionSignerCache(options);
+  } else if (options.redisClient) {
+    _cacheInstance.redisClient = options.redisClient;
   }
   return _cacheInstance;
 }

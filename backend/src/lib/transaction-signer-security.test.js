@@ -129,6 +129,28 @@ describe("DistributedReplayCache (VULN-06)", () => {
       );
     });
 
+    it("claim() atomically grants a hash to only one concurrent request", async () => {
+      redisClient.set
+        .mockResolvedValueOnce("OK")
+        .mockResolvedValueOnce(null);
+      const cache = new DistributedReplayCache({ redisClient, ttlMs: 10_000 });
+
+      const claims = await Promise.all([
+        cache.claim(VALID_HASH),
+        cache.claim(VALID_HASH),
+      ]);
+
+      expect(claims).toEqual([true, false]);
+      expect(redisClient.set).toHaveBeenNthCalledWith(
+        1,
+        expect.stringContaining(VALID_HASH),
+        "1",
+        "EX",
+        10,
+        "NX",
+      );
+    });
+
     it("record() uses ceil(ttlMs/1000) to compute TTL seconds", async () => {
       const cache = new DistributedReplayCache({ redisClient, ttlMs: 1 });
       await cache.record(VALID_HASH);
@@ -186,7 +208,7 @@ describe("verifyTransactionSignatureSecure", () => {
     it("blocks a hash that was seen by another instance (Redis reports it exists)", async () => {
       const mockRedis = {
         exists: vi.fn(async () => 1), // Redis says this hash was already verified
-        set: vi.fn(async () => "OK"),
+        set: vi.fn(async () => null), // SET NX fails because the replay key exists
         del: vi.fn(async () => 1),
       };
       initDistributedReplayCache(mockRedis);
@@ -229,8 +251,8 @@ describe("verifyTransactionSignatureSecure", () => {
 
     it("falls back to local-only protection when Redis errors on has()", async () => {
       const mockRedis = {
-        exists: vi.fn(async () => { throw new Error("timeout"); }),
-        set: vi.fn(async () => "OK"),
+        exists: vi.fn(async () => 0),
+        set: vi.fn(async () => { throw new Error("timeout"); }),
         del: vi.fn(async () => 1),
       };
       initDistributedReplayCache(mockRedis);

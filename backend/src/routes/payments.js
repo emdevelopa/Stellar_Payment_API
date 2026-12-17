@@ -76,7 +76,6 @@ import {
 } from "../lib/stellar.js";
 
 
-const createPaymentRateLimit = createCreatePaymentRateLimit();
 const pathPaymentQuoteRateLimit = createPathPaymentQuoteRateLimit();
 
 const defaultVerifyPaymentRateLimit = createVerifyPaymentRateLimit();
@@ -162,8 +161,10 @@ function applyMetadataFilters(query, rawQuery) {
 
 function createPaymentsRouter({
   verifyPaymentRateLimit = defaultVerifyPaymentRateLimit,
+  redisClient,
 } = {}) {
   const router = express.Router();
+  const createPaymentRateLimit = createCreatePaymentRateLimit({ redisClient });
 
   /**
    * @swagger

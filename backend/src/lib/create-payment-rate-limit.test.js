@@ -1,7 +1,10 @@
 import { createHash } from "node:crypto";
+import express from "express";
+import request from "supertest";
 import { describe, expect, it, vi } from "vitest";
 import {
   CREATE_PAYMENT_RATE_LIMIT_ERROR,
+  CREATE_PAYMENT_RATE_LIMIT_REDIS_PREFIX,
   createCreatePaymentRateLimit,
   getCreatePaymentRateLimitConfig,
   getCreatePaymentRateLimitKey,
@@ -89,6 +92,10 @@ describe("getCreatePaymentRateLimitKey", () => {
       getCreatePaymentRateLimitKey(createRequest({ ip: "10.0.0.4" }))
     ).toBe("10.0.0.4");
   });
+
+  it("handles malformed API key values and missing request IPs", () => {
+    expect(getCreatePaymentRateLimitKey({ get: () => ({}) })).toBe("unknown-ip");
+  });
 });
 
 describe("getRetryAfterSeconds", () => {
@@ -129,6 +136,50 @@ describe("createCreatePaymentRateLimit", () => {
     expect(config.legacyHeaders).toBe(false);
     expect(typeof config.keyGenerator).toBe("function");
     expect(typeof config.handler).toBe("function");
+    expect(config.passOnStoreError).toBe(true);
+  });
+
+  it("creates a namespaced Redis store when a connected client is supplied", () => {
+    const client = { isOpen: true, sendCommand: vi.fn() };
+    const StoreClass = vi.fn(function (options) { return options; });
+    const limiterFactory = vi.fn((config) => config);
+
+    const config = createCreatePaymentRateLimit({ redisClient: client, StoreClass, limiterFactory });
+
+    expect(StoreClass).toHaveBeenCalledWith({
+      sendCommand: expect.any(Function),
+      prefix: CREATE_PAYMENT_RATE_LIMIT_REDIS_PREFIX,
+    });
+    expect(config.store.prefix).toBe(CREATE_PAYMENT_RATE_LIMIT_REDIS_PREFIX);
+    config.store.sendCommand("INCR", "key");
+    expect(client.sendCommand).toHaveBeenCalledWith(["INCR", "key"]);
+  });
+
+  it("does not configure Redis when the client is unavailable", () => {
+    const limiterFactory = vi.fn((config) => config);
+    const config = createCreatePaymentRateLimit({
+      redisClient: { isOpen: false },
+      limiterFactory,
+    });
+
+    expect(config.store).toBeUndefined();
+  });
+
+  it("enforces the configured limit for concurrent HTTP requests", async () => {
+    const app = express();
+    app.use(createCreatePaymentRateLimit({
+      env: { CREATE_PAYMENT_RATE_LIMIT_MAX: "2" },
+    }));
+    app.post("/payments", (_req, res) => res.status(201).json({ ok: true }));
+
+    const results = await Promise.all(
+      Array.from({ length: 3 }, () => request(app).post("/payments")),
+    );
+
+    expect(results.map(({ status }) => status).sort()).toEqual([201, 201, 429]);
+    const blocked = results.find(({ status }) => status === 429);
+    expect(blocked.body.error).toBe(CREATE_PAYMENT_RATE_LIMIT_ERROR);
+    expect(blocked.headers["retry-after"]).toBeDefined();
   });
 
   it("returns a 429 response with Retry-After when the limiter blocks a request", () => {

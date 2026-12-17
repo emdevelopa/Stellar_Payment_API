@@ -212,6 +212,32 @@ export class DistributedReplayCache {
   }
 
   /**
+   * Atomically reserve a hash while it is being verified. This closes the
+   * cross-process gap between checking replay state and recording success.
+   * @param {string} txHash
+   * @returns {Promise<boolean>} True when this request owns the reservation.
+   */
+  async claim(txHash) {
+    if (!this.redisClient) return true;
+    try {
+      const result = await this.redisClient.set(
+        this._key(txHash),
+        "1",
+        "EX",
+        this.ttlSeconds,
+        "NX",
+      );
+      return result === "OK";
+    } catch (err) {
+      logger.warn(
+        { err, txHash },
+        "DistributedReplayCache: Redis claim failed — falling back to local cache only",
+      );
+      return true;
+    }
+  }
+
+  /**
    * Record a txHash in Redis with the configured TTL.
    * Failures are logged but do not throw — the local cache still protects
    * the current pod.
@@ -435,7 +461,9 @@ async function runVerificationPipeline(normalizedHash, options) {
   // instance replay protection in horizontally scaled deployments).
   replayCache.prune();
   const localReplay = replayCache.has(normalizedHash);
-  const distributedReplay = localReplay ? false : await distributedReplayCache.has(normalizedHash);
+  const distributedReplay = localReplay
+    ? false
+    : !(await distributedReplayCache.claim(normalizedHash));
 
   if (localReplay || distributedReplay) {
     txSignatureReplayAttempts.inc();
@@ -461,6 +489,11 @@ async function runVerificationPipeline(normalizedHash, options) {
         "TransactionSigner: cache hit but result is null — falling through to fresh verification",
       );
     } else {
+      if (!cached.result.valid) {
+        await distributedReplayCache.delete(normalizedHash);
+      } else {
+        replayCache.record(normalizedHash);
+      }
       txSignatureVerificationTotal.inc({ outcome: cached.result?.valid ? "valid" : "invalid" });
       logger.debug(
         { txHash: normalizedHash, cached: true },
@@ -479,6 +512,10 @@ async function runVerificationPipeline(normalizedHash, options) {
   }
 
   const finalResult = result ?? { valid: false, reason: "verifier returned no result" };
+
+  if (!finalResult.valid) {
+    await distributedReplayCache.delete(normalizedHash);
+  }
 
   // ── Step 5: Cache the result ───────────────────────────────────────────────
   await cache.set(normalizedHash, finalResult, !!finalResult.valid);
@@ -637,6 +674,7 @@ export function createTransactionSignerMiddlewares({ redisClient } = {}) {
     }
     // Initialise distributed replay cache for cross-instance protection.
     initDistributedReplayCache(redisClient);
+    getTransactionSignerCache({ redisClient });
   }
 
   return [

@@ -354,6 +354,14 @@ describe("TransactionSignerCache", () => {
       expect(cache1).toBe(cache2);
     });
 
+    it("enables Redis on an existing singleton when startup provides a client", () => {
+      const cache = getTransactionSignerCache();
+      const redisClient = { get: vi.fn(), set: vi.fn() };
+
+      expect(getTransactionSignerCache({ redisClient })).toBe(cache);
+      expect(cache.redisClient).toBe(redisClient);
+    });
+
     it("resetTransactionSignerCacheForTest creates a fresh instance", () => {
       const cache1 = getTransactionSignerCache();
       resetTransactionSignerCacheForTest();

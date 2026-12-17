@@ -353,7 +353,10 @@ export async function createApp({ redisClient }) {
   app.use("/api/merchant-branding", requireApiKeyAuth(), idempotencyMiddleware);
   app.use("/api/webhooks", requireApiKeyAuth(), idempotencyMiddleware);
 
-  app.use("/api", createPaymentsRouter({ verifyPaymentRateLimit }));
+  app.use("/api", createPaymentsRouter({
+    verifyPaymentRateLimit,
+    redisClient: redisAvailable ? redisClient : undefined,
+  }));
   app.use("/api", createMerchantsRouter({ merchantRegistrationRateLimit }));
   app.use("/api", authRouter);
   app.use("/api", metricsRouter);

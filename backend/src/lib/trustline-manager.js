@@ -6,11 +6,12 @@
  * - Task #594: Rate limiting for trustline operations
  * - Task #746: Enhanced error recovery mechanisms
  * - Task #596: Optimized SQL queries for trustline data
+ * - Task #1702: Concurrency control and atomic transaction handling
  */
 
 import { createHash, timingSafeEqual } from "node:crypto";
 import * as StellarSdk from "stellar-sdk";
-import { queryWithRetry } from "./db.js";
+import { pool, queryWithRetry } from "./db.js";
 import {
   isValidStellarAccountId,
   verifyTransactionSignature,
@@ -24,13 +25,17 @@ import {
 import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import { logger } from "./logger.js";
 import {
-  recordTrustlineCacheHit as recordTrustlineSignatureCacheHit,
+  recordTrustlineSignatureCacheHit,
   recordTrustlineDeadLetterEntry,
+  recordTrustlineLockAcquisition,
   recordTrustlineRateLimitRejection,
   recordTrustlineRecoveryOutcome,
   recordTrustlineSignatureVerification,
+  recordTrustlineSingleFlightJoin,
+  recordTrustlineTransaction,
   setTrustlineCircuitBreakerState,
   setTrustlineDeadLetterQueueDepth,
+  setTrustlineLocksHeld,
 } from "./trustline-manager-metrics.js";
 
 // Rate limiting constants for trustline operations
@@ -102,13 +107,44 @@ export class TrustlineSignatureVerifier {
   constructor() {
     this.verificationCache = new Map();
     this.cacheTimeout = 5 * 60 * 1000; // 5 minutes
+    // Task #1702: concurrent verifications of the same tx share one Horizon
+    // round-trip, and a clearCache() during a flight must not let that
+    // flight's (possibly stale) result back into the cache.
+    this.singleFlight = new TrustlineSingleFlight();
+    this.cacheGeneration = 0;
   }
 
   /**
-   * Verify trustline operation signature with enhanced security
+   * Verify trustline operation signature with enhanced security.
+   *
+   * Concurrent calls for the same (txHash, expectedOperation) are coalesced
+   * into one verification (Task #1702). `skipCache: true` always runs a fresh,
+   * independent verification.
    */
   async verifyTrustlineSignature(txHash, options = {}) {
+    const normalizedOptions =
+      typeof options === "string"
+        ? { expectedOperation: options }
+        : options || {};
+    const { expectedOperation = "changeTrust", skipCache = false } =
+      normalizedOptions;
+
+    if (skipCache || !txHash || typeof txHash !== "string") {
+      return this._verifyTrustlineSignature(txHash, normalizedOptions);
+    }
+
+    return this.singleFlight.run(`${txHash}:${expectedOperation}`, () =>
+      this._verifyTrustlineSignature(txHash, normalizedOptions),
+    );
+  }
+
+  /**
+   * Uncoordinated verification (cache lookup, Horizon checks, cache write).
+   * Never throws: failures are returned as `{ valid: false, ... }`.
+   */
+  async _verifyTrustlineSignature(txHash, options = {}) {
     const verificationStart = Date.now();
+    const cacheGeneration = this.cacheGeneration;
     try {
       if (!txHash || typeof txHash !== "string") {
         throw new Error(
@@ -174,8 +210,8 @@ export class TrustlineSignatureVerifier {
         (Date.now() - verificationStart) / 1000,
       );
 
-      // Cache the result
-      if (!skipCache) {
+      // Cache the result, unless the cache was cleared while we were in flight
+      if (!skipCache && cacheGeneration === this.cacheGeneration) {
         this._pruneCache();
         this.verificationCache.set(cacheKey, {
           result,
@@ -207,9 +243,9 @@ export class TrustlineSignatureVerifier {
     const NETWORK = (process.env.STELLAR_NETWORK || "testnet").toLowerCase();
     const server = new StellarSdk.Horizon.Server(
       process.env.STELLAR_HORIZON_URL ||
-        (NETWORK === "public"
-          ? "https://horizon.stellar.org"
-          : "https://horizon-testnet.stellar.org"),
+      (NETWORK === "public"
+        ? "https://horizon.stellar.org"
+        : "https://horizon-testnet.stellar.org"),
     );
 
     try {
@@ -344,6 +380,8 @@ export class TrustlineSignatureVerifier {
    */
   clearCache() {
     this.verificationCache.clear();
+    this.cacheGeneration++;
+    this.singleFlight.clear();
   }
 }
 
@@ -1182,6 +1220,393 @@ export class TrustlineErrorRecovery {
 }
 
 /**
+ * Task #1702: Concurrency control and atomic transaction handling
+ *
+ * Trustline operations are triggered by HTTP requests, webhooks and retries,
+ * often for the same transaction at the same time. Without coordination this
+ * produced duplicate Horizon round-trips, duplicate audit rows, and partial
+ * writes when a multi-statement update failed half way. This section adds:
+ *
+ * - TrustlineConcurrencyError: typed, coded errors for lock/transaction failures
+ * - TrustlineKeyedMutex: a per-key FIFO async lock with a wait timeout and a
+ *   bounded waiter queue (serialises work per merchant/transaction in-process)
+ * - TrustlineSingleFlight: de-duplicates concurrent identical async calls
+ * - withTrustlineTransaction: BEGIN/COMMIT/ROLLBACK on a dedicated pooled
+ *   client, an optional transaction-scoped Postgres advisory lock (serialises
+ *   work across API instances), and bounded retry on serialization failures
+ *   and deadlocks (SQLSTATE 40001 / 40P01)
+ */
+
+export const TRUSTLINE_LOCK_TIMEOUT_MS = 10 * 1000;
+export const TRUSTLINE_LOCK_MAX_WAITERS = 100;
+export const TRUSTLINE_TX_MAX_ATTEMPTS = 3;
+const TRUSTLINE_TX_RETRY_BASE_MS = 50;
+const TRUSTLINE_LOCK_KEY_MAX_LENGTH = 256;
+const TRUSTLINE_TX_RETRYABLE_CODES = new Set(["40001", "40P01"]);
+const TRUSTLINE_TX_ISOLATION_LEVELS = new Map([
+  ["read committed", "READ COMMITTED"],
+  ["repeatable read", "REPEATABLE READ"],
+  ["serializable", "SERIALIZABLE"],
+]);
+
+/**
+ * Error raised by the trustline concurrency layer.
+ *
+ * code:
+ *   LOCK_TIMEOUT          – waited longer than timeoutMs for a keyed lock
+ *   LOCK_QUEUE_FULL       – too many callers already waiting for the same key
+ *   INVALID_LOCK_KEY      – key missing, not a string, or too long
+ *   TRANSACTION_FAILED    – transaction rolled back (cause attached)
+ *   CONNECTION_FAILED     – could not obtain a pooled client
+ *   INVALID_ARGUMENT      – bad input to an atomic operation
+ */
+export class TrustlineConcurrencyError extends Error {
+  constructor(message, code, { cause, retryable = false, attempts } = {}) {
+    super(message);
+    this.name = "TrustlineConcurrencyError";
+    this.code = code;
+    this.retryable = retryable;
+    if (attempts !== undefined) this.attempts = attempts;
+    if (cause !== undefined) this.cause = cause;
+  }
+}
+
+function assertLockKey(key) {
+  if (
+    typeof key !== "string" ||
+    key.length === 0 ||
+    key.length > TRUSTLINE_LOCK_KEY_MAX_LENGTH
+  ) {
+    throw new TrustlineConcurrencyError(
+      `Trustline lock key must be a non-empty string of at most ${TRUSTLINE_LOCK_KEY_MAX_LENGTH} characters`,
+      "INVALID_LOCK_KEY",
+    );
+  }
+}
+
+/**
+ * Map a lock key to a signed 64-bit integer for pg_advisory_xact_lock.
+ * SHA-256 keeps collisions negligible and means raw (caller-influenced) key
+ * material never reaches SQL; it is always passed as a bound bigint parameter.
+ */
+export function trustlineAdvisoryLockId(key) {
+  assertLockKey(key);
+  const digest = createHash("sha256").update(`trustline:${key}`).digest();
+  return digest.readBigInt64BE(0).toString();
+}
+
+/**
+ * Per-key FIFO async mutex.
+ *
+ * Callers for the same key run strictly one at a time, in arrival order;
+ * callers for different keys never block each other. Entries are removed as
+ * soon as a key is idle, so memory is bounded by the number of keys in use.
+ * This coordinates work inside one process; pair it with an advisory lock
+ * (withTrustlineTransaction({ lockKey })) for cross-instance exclusion.
+ */
+export class TrustlineKeyedMutex {
+  constructor({
+    timeoutMs = TRUSTLINE_LOCK_TIMEOUT_MS,
+    maxWaiters = TRUSTLINE_LOCK_MAX_WAITERS,
+  } = {}) {
+    this.timeoutMs = timeoutMs;
+    this.maxWaiters = maxWaiters;
+    /** key -> { held: boolean, waiters: Array<{ grant, reject, timer }> } */
+    this.locks = new Map();
+    this.heldCount = 0;
+  }
+
+  /**
+   * Acquire the lock for `key`. Resolves to a release function that must be
+   * called exactly once; extra calls are ignored.
+   */
+  acquire(key, { timeoutMs = this.timeoutMs } = {}) {
+    assertLockKey(key);
+    const startedAt = Date.now();
+    let entry = this.locks.get(key);
+    if (!entry) {
+      entry = { held: false, waiters: [] };
+      this.locks.set(key, entry);
+    }
+
+    if (!entry.held) {
+      entry.held = true;
+      this._setHeld(this.heldCount + 1);
+      recordTrustlineLockAcquisition("acquired", 0);
+      return Promise.resolve(this._makeRelease(key, entry));
+    }
+
+    if (entry.waiters.length >= this.maxWaiters) {
+      recordTrustlineLockAcquisition("queue_full");
+      logger.warn(
+        { lockKey: key, waiters: entry.waiters.length },
+        "Trustline lock queue full",
+      );
+      return Promise.reject(
+        new TrustlineConcurrencyError(
+          `Too many concurrent trustline operations waiting for "${key}"`,
+          "LOCK_QUEUE_FULL",
+          { retryable: true },
+        ),
+      );
+    }
+
+    return new Promise((resolve, reject) => {
+      const waiter = {
+        grant: () => {
+          clearTimeout(waiter.timer);
+          recordTrustlineLockAcquisition(
+            "acquired",
+            (Date.now() - startedAt) / 1000,
+          );
+          resolve(this._makeRelease(key, entry));
+        },
+        reject,
+        timer: null,
+      };
+      waiter.timer = setTimeout(() => {
+        const index = entry.waiters.indexOf(waiter);
+        if (index !== -1) entry.waiters.splice(index, 1);
+        recordTrustlineLockAcquisition(
+          "timeout",
+          (Date.now() - startedAt) / 1000,
+        );
+        logger.warn(
+          { lockKey: key, timeoutMs },
+          "Timed out waiting for trustline lock",
+        );
+        reject(
+          new TrustlineConcurrencyError(
+            `Timed out after ${timeoutMs}ms waiting for trustline lock "${key}"`,
+            "LOCK_TIMEOUT",
+            { retryable: true },
+          ),
+        );
+      }, timeoutMs);
+      if (typeof waiter.timer.unref === "function") waiter.timer.unref();
+      entry.waiters.push(waiter);
+    });
+  }
+
+  /** Run `fn` while holding the lock for `key`; always releases. */
+  async runExclusive(key, fn, options = {}) {
+    if (typeof fn !== "function") {
+      throw new TrustlineConcurrencyError(
+        "runExclusive requires a function",
+        "INVALID_ARGUMENT",
+      );
+    }
+    const release = await this.acquire(key, options);
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  isLocked(key) {
+    return this.locks.get(key)?.held === true;
+  }
+
+  getStats() {
+    let waiting = 0;
+    for (const entry of this.locks.values()) waiting += entry.waiters.length;
+    return { keys: this.locks.size, held: this.heldCount, waiting };
+  }
+
+  _makeRelease(key, entry) {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = entry.waiters.shift();
+      if (next) {
+        // Hand the lock straight to the next waiter; it stays held.
+        next.grant();
+        return;
+      }
+      entry.held = false;
+      this._setHeld(this.heldCount - 1);
+      if (this.locks.get(key) === entry) this.locks.delete(key);
+    };
+  }
+
+  _setHeld(count) {
+    this.heldCount = Math.max(0, count);
+    setTrustlineLocksHeld(this.heldCount);
+  }
+}
+
+/**
+ * Collapses concurrent calls for the same key into one execution.
+ * Every caller receives the same settled value or error; the entry is
+ * removed once it settles, so later calls start a fresh execution.
+ */
+export class TrustlineSingleFlight {
+  constructor() {
+    this.inFlight = new Map();
+  }
+
+  run(key, fn) {
+    const existing = this.inFlight.get(key);
+    if (existing) {
+      recordTrustlineSingleFlightJoin();
+      return existing;
+    }
+    const promise = Promise.resolve()
+      .then(fn)
+      .finally(() => {
+        if (this.inFlight.get(key) === promise) this.inFlight.delete(key);
+      });
+    this.inFlight.set(key, promise);
+    return promise;
+  }
+
+  has(key) {
+    return this.inFlight.has(key);
+  }
+
+  get size() {
+    return this.inFlight.size;
+  }
+
+  clear() {
+    this.inFlight.clear();
+  }
+}
+
+/** Process-wide lock shared by every TrustlineManager in this process. */
+export const trustlineMutex = new TrustlineKeyedMutex();
+
+/**
+ * Run `work(client)` inside one database transaction.
+ *
+ * - Uses a dedicated pooled client so every statement runs on the same
+ *   connection, then COMMITs, or ROLLBACKs on any error.
+ * - `lockKey` takes a transaction-scoped advisory lock
+ *   (pg_advisory_xact_lock) right after BEGIN, so concurrent transactions for
+ *   the same key are serialised across all API instances. Postgres releases
+ *   it automatically on COMMIT/ROLLBACK, including if this process dies.
+ * - Serialization failures and deadlocks (40001 / 40P01) retry the whole
+ *   transaction up to `maxAttempts` times with jittered backoff; `work` must
+ *   therefore be safe to re-run (only use `client`, no external side effects).
+ * - If ROLLBACK itself fails the connection is discarded, never returned to
+ *   the pool in an unknown transaction state.
+ *
+ * @param {(client: import("pg").PoolClient) => Promise<T>} work
+ * @param {object} [options]
+ * @param {string} [options.lockKey]
+ * @param {"read committed"|"repeatable read"|"serializable"} [options.isolationLevel]
+ * @param {number} [options.maxAttempts]
+ * @param {{ connect: () => Promise<import("pg").PoolClient> }} [options.pool]
+ * @param {string} [options.context] label for logs
+ * @returns {Promise<T>}
+ * @template T
+ */
+export async function withTrustlineTransaction(work, options = {}) {
+  const {
+    lockKey,
+    isolationLevel = "read committed",
+    maxAttempts = TRUSTLINE_TX_MAX_ATTEMPTS,
+    pool: txPool = pool,
+    context = "trustline transaction",
+  } = options;
+
+  if (typeof work !== "function") {
+    throw new TrustlineConcurrencyError(
+      "withTrustlineTransaction requires a function",
+      "INVALID_ARGUMENT",
+    );
+  }
+  const isolation = TRUSTLINE_TX_ISOLATION_LEVELS.get(
+    String(isolationLevel).toLowerCase(),
+  );
+  if (!isolation) {
+    throw new TrustlineConcurrencyError(
+      `Unsupported isolation level: ${isolationLevel}`,
+      "INVALID_ARGUMENT",
+    );
+  }
+  const advisoryLockId =
+    lockKey === undefined ? null : trustlineAdvisoryLockId(lockKey);
+  const attemptsAllowed = Math.max(1, Math.floor(Number(maxAttempts) || 1));
+
+  for (let attempt = 1; ; attempt++) {
+    let client;
+    try {
+      client = await txPool.connect();
+    } catch (error) {
+      recordTrustlineTransaction("failed");
+      logger.error(
+        { err: error, context },
+        "Failed to acquire database client for trustline transaction",
+      );
+      throw new TrustlineConcurrencyError(
+        `Could not start ${context}: ${error.message}`,
+        "CONNECTION_FAILED",
+        { cause: error, retryable: true, attempts: attempt },
+      );
+    }
+
+    let discardClient = false;
+    try {
+      await client.query(`BEGIN ISOLATION LEVEL ${isolation}`);
+      if (advisoryLockId !== null) {
+        // Bound time spent waiting on cross-process contention so a hot key
+        // cannot occupy a pooled connection for the global query timeout.
+        await client.query("SET LOCAL lock_timeout = '2s'");
+        await client.query("SELECT pg_advisory_xact_lock($1::bigint)", [
+          advisoryLockId,
+        ]);
+      }
+      const result = await work(client);
+      await client.query("COMMIT");
+      recordTrustlineTransaction("committed");
+      return result;
+    } catch (error) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        discardClient = true;
+        logger.error(
+          { err: rollbackError, context },
+          "Failed to roll back trustline transaction; discarding connection",
+        );
+      }
+
+      const retryable = TRUSTLINE_TX_RETRYABLE_CODES.has(error?.code);
+      if (retryable && attempt < attemptsAllowed) {
+        recordTrustlineTransaction("retried");
+        const delay =
+          TRUSTLINE_TX_RETRY_BASE_MS * 2 ** (attempt - 1) +
+          Math.floor(Math.random() * TRUSTLINE_TX_RETRY_BASE_MS);
+        logger.warn(
+          { context, attempt, code: error.code, delayMs: delay },
+          "Retrying trustline transaction after serialization conflict",
+        );
+        client.release(discardClient);
+        client = null;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        continue;
+      }
+
+      recordTrustlineTransaction("rolled_back");
+      logger.error(
+        { err: error, context, attempt },
+        "Trustline transaction rolled back",
+      );
+      throw new TrustlineConcurrencyError(
+        `${context} rolled back: ${error?.message ?? String(error)}`,
+        "TRANSACTION_FAILED",
+        { cause: error, retryable, attempts: attempt },
+      );
+    } finally {
+      if (client) client.release(discardClient);
+    }
+  }
+}
+
+/**
  * Task #596: Optimized SQL queries for trustline data
  *
  * Provides optimized database queries for trustline-related operations:
@@ -1404,7 +1829,23 @@ export class TrustlineQueryOptimizer {
       RETURNING id, created_at
     `;
 
-    const params = [
+    const params = TrustlineQueryOptimizer._buildVerificationAuditParams({
+      merchantId,
+      txHash,
+      verification,
+    });
+
+    return TrustlineErrorRecovery.executeWithRecovery(
+      () => queryWithRetry(query, params),
+      `log trustline verification for merchant ${merchantId}`,
+    );
+  }
+
+  /**
+   * Parameter list shared by the plain and the atomic audit inserts.
+   */
+  static _buildVerificationAuditParams({ merchantId, txHash, verification }) {
+    return [
       merchantId,
       txHash,
       verification.operationType || "unknown",
@@ -1421,10 +1862,91 @@ export class TrustlineQueryOptimizer {
         timestamp: new Date().toISOString(),
       }),
     ];
+  }
 
-    return TrustlineErrorRecovery.executeWithRecovery(
-      () => queryWithRetry(query, params),
-      `log trustline verification for merchant ${merchantId}`,
+  /**
+   * Task #1702: Record a trustline verification audit row exactly once.
+   *
+   * Concurrent callers (API instances, webhook retries) recording the same
+   * (merchant, tx, operation) are serialised by a transaction-scoped advisory
+   * lock; the first inserts, the rest get the existing row back with
+   * `deduplicated: true`. The read and the insert commit or roll back together.
+   *
+   * @returns {Promise<{ rows: Array<{ id: string, created_at: string }>, deduplicated: boolean }>}
+   */
+  static async recordTrustlineVerificationAtomic(
+    { merchantId = null, txHash, verification },
+    options = {},
+  ) {
+    if (typeof txHash !== "string" || !/^[0-9a-fA-F]{64}$/.test(txHash)) {
+      throw new TrustlineConcurrencyError(
+        "txHash must be a 64-character hex transaction hash",
+        "INVALID_ARGUMENT",
+      );
+    }
+    if (merchantId !== null && typeof merchantId !== "string") {
+      throw new TrustlineConcurrencyError(
+        "merchantId must be a string or null",
+        "INVALID_ARGUMENT",
+      );
+    }
+    if (!verification || typeof verification !== "object") {
+      throw new TrustlineConcurrencyError(
+        "verification result is required",
+        "INVALID_ARGUMENT",
+      );
+    }
+
+    const normalizedHash = txHash.toLowerCase();
+    const operationType = verification.operationType || "unknown";
+    const auditLockKey =
+      `verification:${merchantId ?? "-"}:${normalizedHash}:${operationType}`.slice(0, 256);
+    const params = TrustlineQueryOptimizer._buildVerificationAuditParams({
+      merchantId,
+      txHash: normalizedHash,
+      verification,
+    });
+
+    return withTrustlineTransaction(
+      async (client) => {
+        const existing = await client.query(
+          `SELECT id, created_at
+             FROM trustline_verifications
+            WHERE merchant_id IS NOT DISTINCT FROM $1
+              AND tx_hash = $2
+              AND operation_type = $3
+            ORDER BY created_at ASC
+            LIMIT 1`,
+          [merchantId, normalizedHash, operationType],
+        );
+        if (existing.rows.length > 0) {
+          return { rows: existing.rows, deduplicated: true };
+        }
+
+        const inserted = await client.query(
+          `INSERT INTO trustline_verifications (
+             merchant_id,
+             tx_hash,
+             operation_type,
+             asset_code,
+             asset_issuer,
+             signature_valid,
+             is_multisig,
+             signature_count,
+             threshold_met,
+             verification_reason,
+             verification_metadata
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+           RETURNING id, created_at`,
+          params,
+        );
+        return { rows: inserted.rows, deduplicated: false };
+      },
+      {
+        ...options,
+        lockKey: auditLockKey,
+        context: "record trustline verification",
+      },
     );
   }
 
@@ -1543,6 +2065,7 @@ export class TrustlineManager {
     this.rateLimiter = TrustlineRateLimiter;
     this.errorRecovery = TrustlineErrorRecovery;
     this.queryOptimizer = TrustlineQueryOptimizer;
+    this.mutex = trustlineMutex;
   }
 
   /**
@@ -1559,6 +2082,75 @@ export class TrustlineManager {
         }),
       `verify trustline transaction ${txHash}`,
     );
+  }
+
+  /**
+   * Task #1702: Verify a trustline transaction and record its audit row as one
+   * coordinated unit.
+   *
+   * - Work for the same (merchant, tx) runs one caller at a time in this
+   *   process (keyed mutex), and the audit write is serialised across
+   *   instances by an advisory lock inside a single DB transaction.
+   * - Concurrent identical verifications share one Horizon round-trip.
+   * - An invalid verification is still audited (security trail); the audit
+   *   write failing never hides the verification result: it is reported as
+   *   `audit: { recorded: false, error }`.
+   */
+  async verifyAndRecordTrustline(merchantId, txHash, options = {}) {
+    const { lockTimeoutMs, ...verifyOptions } = options;
+    const lockKey = `merchant:${merchantId ?? "-"}:tx:${txHash}`.slice(0, 256);
+
+    return this.mutex.runExclusive(
+      lockKey,
+      async () => {
+        const verification = await this.verifyTrustlineTransaction(
+          txHash,
+          verifyOptions,
+        );
+
+        try {
+          const audit =
+            await this.queryOptimizer.recordTrustlineVerificationAtomic({
+              merchantId,
+              txHash,
+              verification,
+            });
+          return {
+            verification,
+            audit: {
+              recorded: true,
+              deduplicated: audit.deduplicated,
+              id: audit.rows[0]?.id ?? null,
+              createdAt: audit.rows[0]?.created_at ?? null,
+            },
+          };
+        } catch (error) {
+          logger.error(
+            { err: error, merchantId, code: error.code },
+            "Failed to record trustline verification audit entry",
+          );
+          return {
+            verification,
+            audit: {
+              recorded: false,
+              error: error.message,
+              code: error.code ?? null,
+            },
+          };
+        }
+      },
+      lockTimeoutMs === undefined ? {} : { timeoutMs: lockTimeoutMs },
+    );
+  }
+
+  /**
+   * Snapshot of the concurrency layer for health/diagnostics endpoints.
+   */
+  getConcurrencyStats() {
+    return {
+      locks: this.mutex.getStats(),
+      inFlightVerifications: this.signatureVerifier.singleFlight.size,
+    };
   }
 
   /**

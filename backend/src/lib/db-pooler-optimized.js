@@ -443,7 +443,7 @@ export async function optimizedQuery(
   // a null/undefined query text propagate into generateCacheKey()/
   // cachedQuery(), where it previously surfaced as an unguarded null
   // pointer exception several stack frames away from the actual mistake.
-  if (typeof text !== "string" || text.length === 0) {
+  if (typeof text !== "string" || text.trim().length === 0 || text.includes("\0") || !Array.isArray(values)) {
     const error = new Error("optimizedQuery requires a non-empty query string");
     error.status = 400;
     error.code = "DB_POOLER_INVALID_QUERY";

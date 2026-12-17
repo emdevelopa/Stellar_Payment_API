@@ -41,8 +41,11 @@ export function generateCacheKey(text, values = []) {
   // directly, so a null/undefined query text (e.g. a caller building the
   // query dynamically and forgetting a branch) threw a null pointer
   // exception here instead of a clear, catchable error.
-  if (typeof text !== "string" || text.length === 0) {
+  if (typeof text !== "string" || text.trim().length === 0 || text.includes("\0")) {
     throw new TypeError("generateCacheKey requires a non-empty query string");
+  }
+  if (!Array.isArray(values)) {
+    throw new TypeError("generateCacheKey requires an array of query parameters");
   }
   const normalized = text.replace(/\s+/g, " ").trim();
   const payload = JSON.stringify({ q: normalized, v: values });
@@ -182,8 +185,11 @@ export async function cachedQuery(
   // String.prototype methods on it, which previously threw a null pointer
   // exception ("Cannot read properties of undefined") instead of a
   // descriptive error.
-  if (typeof text !== "string" || text.length === 0) {
+  if (typeof text !== "string" || text.trim().length === 0 || text.includes("\0")) {
     throw new TypeError("cachedQuery requires a non-empty query string");
+  }
+  if (!Array.isArray(values)) {
+    throw new TypeError("cachedQuery requires an array of query parameters");
   }
 
   // Only cache SELECT queries

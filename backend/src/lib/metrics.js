@@ -600,6 +600,12 @@ export const dashboardMetricsCacheMissTotal = new client.Counter({
   labelNames: ["endpoint"],
 });
 
+export const dashboardMetricsCacheOperationsTotal = new client.Counter({
+  name: "dashboard_metrics_cache_operations_total",
+  help: "Dashboard metrics cache operation outcomes",
+  labelNames: ["operation", "outcome"],
+});
+
 /**
  * Webhook Event Dispatcher Cache Metrics (Issue #1100)
  */
@@ -1090,6 +1096,7 @@ register.registerMetric(dashboardMetricsRequestDuration);
 register.registerMetric(dashboardMetricsErrorsTotal);
 register.registerMetric(dashboardMetricsCacheHitTotal);
 register.registerMetric(dashboardMetricsCacheMissTotal);
+register.registerMetric(dashboardMetricsCacheOperationsTotal);
 register.registerMetric(webhookEventCacheHitTotal);
 register.registerMetric(webhookEventCacheMissTotal);
 register.registerMetric(webhookEventCacheSize);

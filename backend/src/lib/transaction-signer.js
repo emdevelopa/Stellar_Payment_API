@@ -62,6 +62,177 @@ const CONFIG = Object.freeze({
   REPLAY_PRUNE_INTERVAL_MS: 60 * 1000,
 });
 
+// ── Input Sanitization ────────────────────────────────────────────────────────
+
+const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+// eslint-disable-next-line no-control-regex
+const UNSAFE_CONTROL_CHARS = /[\u0000-\u001F\u007F]/g;
+const MAX_TX_HASH_LENGTH = 64;
+const MAX_VERIFY_OPTIONS_KEYS = 8;
+const ALLOWED_VERIFY_OPTION_KEYS = new Set([
+  "maxRetries",
+  "retryDelay",
+  "networkPassphrase",
+  "horizonUrl",
+]);
+
+function isPlainObject(value) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function stripControlChars(value) {
+  return String(value).replace(UNSAFE_CONTROL_CHARS, "");
+}
+
+function sanitizeString(value, { maxLength = 256, trim = true } = {}) {
+  if (typeof value !== "string") return null;
+  const cleaned = stripControlChars(trim ? value.trim() : value);
+  if (cleaned.length === 0) return "";
+  if (cleaned.length > maxLength) return cleaned.slice(0, maxLength);
+  return cleaned;
+}
+
+/**
+ * Normalize and sanitize a txHash input.
+ * Returns a lowercase hex string when possible, otherwise a sanitized string.
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function sanitizeTxHash(value) {
+  if (typeof value !== "string") return "";
+  // Remove control chars/whitespace noise and normalize case for hex hashes.
+  const cleaned = stripControlChars(value).trim();
+  if (cleaned === "") return "";
+  // Bound length before regex to avoid oversized payloads.
+  const bounded = cleaned.slice(0, MAX_TX_HASH_LENGTH);
+  return bounded.toLowerCase();
+}
+
+/**
+ * Sanitize verification options passed to the signer verification pipeline.
+ * Only allowlisted keys are preserved; values are type/range constrained.
+ * This prevents prototype pollution, unexpected object graphs, and abusive
+ * retry settings from crossing the trust boundary.
+ *
+ * @param {unknown} options
+ * @returns {{ sanitized: Record<string, unknown>, warnings: string[] }}
+ */
+export function sanitizeVerifySignatureOptions(options) {
+  if (options == null) return { sanitized: {}, warnings: [] };
+  if (!isPlainObject(options)) {
+    return { sanitized: {}, warnings: ["options_not_plain_object"] };
+  }
+
+  const sanitized = {};
+  const warnings = [];
+  const entries = Object.entries(options);
+  if (entries.length > MAX_VERIFY_OPTIONS_KEYS) {
+    warnings.push("options_too_many_keys");
+  }
+
+  for (const [rawKey, rawValue] of entries.slice(0, MAX_VERIFY_OPTIONS_KEYS)) {
+    const key = stripControlChars(rawKey).trim();
+    if (!key || DANGEROUS_KEYS.has(key) || !ALLOWED_VERIFY_OPTION_KEYS.has(key)) {
+      warnings.push(`ignored_option:${key || "invalid_key"}`);
+      continue;
+    }
+
+    if (key === "maxRetries") {
+      const n = Number(rawValue);
+      if (Number.isFinite(n)) sanitized.maxRetries = Math.min(Math.max(0, Math.trunc(n)), 5);
+      else warnings.push("invalid_maxRetries");
+      continue;
+    }
+
+    if (key === "retryDelay") {
+      const n = Number(rawValue);
+      if (Number.isFinite(n)) sanitized.retryDelay = Math.min(Math.max(0, Math.trunc(n)), 5000);
+      else warnings.push("invalid_retryDelay");
+      continue;
+    }
+
+    if (key === "networkPassphrase") {
+      const s = sanitizeString(rawValue, { maxLength: 256 });
+      if (s) sanitized.networkPassphrase = s;
+      else warnings.push("invalid_networkPassphrase");
+      continue;
+    }
+
+    if (key === "horizonUrl") {
+      const s = sanitizeString(rawValue, { maxLength: 512 });
+      if (!s) {
+        warnings.push("invalid_horizonUrl");
+        continue;
+      }
+      try {
+        const url = new URL(s);
+        if (url.protocol !== "https:" && url.protocol !== "http:") {
+          warnings.push("invalid_horizonUrl_protocol");
+          continue;
+        }
+        sanitized.horizonUrl = url.toString();
+      } catch {
+        warnings.push("invalid_horizonUrl");
+      }
+    }
+  }
+
+  return { sanitized, warnings };
+}
+
+/**
+ * Validate and sanitize the request payload for signature verification.
+ * Accepts only a plain object with a string txHash. Unknown keys are rejected
+ * to prevent mass-assignment / confused-deputy inputs.
+ *
+ * @param {unknown} payload
+ * @returns {{ valid: boolean, reason?: string, value?: { txHash: string } }}
+ */
+export function validateVerifySignaturePayload(payload) {
+  if (!isPlainObject(payload)) {
+    txSignatureValidationFailures.inc({ reason: "invalid_payload_shape" });
+    return { valid: false, reason: "Request body must be a JSON object" };
+  }
+
+  const allowedKeys = new Set(["txHash"]);
+  for (const key of Object.keys(payload)) {
+    const cleanKey = stripControlChars(key).trim();
+    if (DANGEROUS_KEYS.has(cleanKey)) {
+      txSignatureValidationFailures.inc({ reason: "dangerous_key" });
+      return { valid: false, reason: "Request body contains forbidden keys" };
+    }
+    if (!allowedKeys.has(cleanKey)) {
+      txSignatureValidationFailures.inc({ reason: "unknown_field" });
+      return { valid: false, reason: `Unexpected field: ${cleanKey || "invalid"}` };
+    }
+  }
+
+  if (!Object.prototype.hasOwnProperty.call(payload, "txHash")) {
+    txSignatureValidationFailures.inc({ reason: "missing_tx_hash" });
+    return { valid: false, reason: "txHash is required" };
+  }
+
+  const txHash = sanitizeTxHash(payload.txHash);
+  const format = validateTxHashFormat(txHash);
+  if (!format.valid) return format;
+
+  return { valid: true, value: { txHash } };
+}
+
+function validateTxHashFormat(txHash) {
+  if (typeof txHash !== "string" || txHash.trim() === "") {
+    txSignatureValidationFailures.inc({ reason: "empty_or_non_string" });
+    return { valid: false, reason: "txHash must be a non-empty string" };
+  }
+  if (!CONFIG.TX_HASH_REGEX.test(txHash)) {
+    txSignatureValidationFailures.inc({ reason: "invalid_format" });
+    return { valid: false, reason: "txHash must be 64 lowercase hex characters" };
+  }
+  return { valid: true };
+}
+
 // ── In-Process Replay Cache ───────────────────────────────────────────────────
 
 /**
@@ -324,15 +495,8 @@ export function initDistributedReplayCache(redisClient) {
  * @returns {{ valid: boolean, reason?: string }}
  */
 export function validateTxHash(txHash) {
-  if (typeof txHash !== "string" || txHash.trim() === "") {
-    txSignatureValidationFailures.inc({ reason: "empty_or_non_string" });
-    return { valid: false, reason: "txHash must be a non-empty string" };
-  }
-  if (!CONFIG.TX_HASH_REGEX.test(txHash)) {
-    txSignatureValidationFailures.inc({ reason: "invalid_format" });
-    return { valid: false, reason: "txHash must be 64 lowercase hex characters" };
-  }
-  return { valid: true };
+  const normalized = sanitizeTxHash(txHash);
+  return validateTxHashFormat(normalized);
 }
 
 // ── Metrics Helpers ───────────────────────────────────────────────────────────
@@ -414,8 +578,9 @@ export async function verifyTransactionSignatureSecure(txHash, options = {}) {
   const timerEnd = txSignatureVerificationLatency.startTimer({ label: "transaction_signer" });
 
   try {
-    // ── Step 1: Format validation ──────────────────────────────────────────────
-    const formatCheck = validateTxHash(txHash);
+    // ── Step 1: Format validation + sanitization ───────────────────────────────
+    const normalizedHash = sanitizeTxHash(txHash);
+    const formatCheck = validateTxHashFormat(normalizedHash);
     if (!formatCheck.valid) {
       txSignatureVerificationErrors.inc({ error_type: "validation_failure" });
       logger.warn(
@@ -425,7 +590,14 @@ export async function verifyTransactionSignatureSecure(txHash, options = {}) {
       return { valid: false, reason: formatCheck.reason };
     }
 
-    const normalizedHash = txHash.toLowerCase();
+    const { sanitized: safeOptions, warnings } = sanitizeVerifySignatureOptions(options);
+    if (warnings.length > 0) {
+      txSignatureValidationFailures.inc({ reason: "invalid_options" });
+      logger.warn(
+        { txHash: normalizedHash, warnings },
+        "TransactionSigner: ignored unsafe verify options",
+      );
+    }
 
     // A verification for this exact hash is already in flight — await its
     // result instead of racing it (see `inFlightVerifications` above).
@@ -434,7 +606,7 @@ export async function verifyTransactionSignatureSecure(txHash, options = {}) {
       return await existing;
     }
 
-    const verificationPromise = runVerificationPipeline(normalizedHash, options);
+    const verificationPromise = runVerificationPipeline(normalizedHash, safeOptions);
     inFlightVerifications.set(normalizedHash, verificationPromise);
     try {
       return await verificationPromise;
@@ -698,15 +870,13 @@ export function createTransactionSignerMiddlewares({ redisClient } = {}) {
  * @param {import('express').Response} res
  */
 export async function handleVerifySignature(req, res) {
-  const txHash = req.body?.txHash;
-
-  const formatCheck = validateTxHash(txHash);
-  if (!formatCheck.valid) {
-    return res.status(400).json({ error: formatCheck.reason });
+  const payloadCheck = validateVerifySignaturePayload(req.body);
+  if (!payloadCheck.valid) {
+    return res.status(400).json({ error: payloadCheck.reason });
   }
 
   try {
-    const result = await verifyTransactionSignatureSecure(txHash);
+    const result = await verifyTransactionSignatureSecure(payloadCheck.value.txHash);
     return res.status(result.valid ? 200 : 422).json(result);
   } catch (err) {
     logger.warn({ err }, "TransactionSigner route: unhandled error");

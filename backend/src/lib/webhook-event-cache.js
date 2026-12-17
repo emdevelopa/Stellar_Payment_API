@@ -24,8 +24,8 @@ import {
 
 const DEFAULT_CACHE_TTL = 300000;
 const DEFAULT_MAX_ENTRIES = 10000;
-const DEDUPLICATION_WINDOW = 86400000;
-const MAX_RETRY_ATTEMPTS = 5;
+export const DEDUPLICATION_WINDOW = 86400000;
+export const MAX_RETRY_ATTEMPTS = 5;
 
 // Input validation constants
 const MAX_MERCHANT_ID_LENGTH = 128;
@@ -137,7 +137,7 @@ class WebhookEventCache {
     const key = this.generateEventKey(merchantId, eventType, paymentId);
     const cached = this.payloadCache.get(key);
 
-    if (cached && Date.now() - cached.timestamp < this.ttl) {
+    if (cached && typeof cached.timestamp === "number" && Date.now() - cached.timestamp < this.ttl) {
       webhookEventCacheHitTotal.inc({ event_type: eventType });
       logger.debug({ key }, "Webhook payload cache hit");
       return cached.payload;

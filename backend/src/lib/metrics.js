@@ -1202,3 +1202,11 @@ export const idempotencyOrphanedCompletionsTotal = new client.Counter({
 register.registerMetric(idempotencyRequestsTotal);
 register.registerMetric(idempotencyLockDuration);
 register.registerMetric(idempotencyOrphanedCompletionsTotal);
+
+// Fixed outcome labels avoid exposing tokens, client IPs or metadata.
+export const recaptchaVerificationsTotal = new client.Counter({
+  name: "recaptcha_verifications_total",
+  help: "reCAPTCHA middleware verification outcomes",
+  labelNames: ["outcome"],
+});
+register.registerMetric(recaptchaVerificationsTotal);

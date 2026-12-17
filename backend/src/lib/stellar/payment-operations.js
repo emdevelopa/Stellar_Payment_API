@@ -14,6 +14,10 @@ import {
   paymentMatchingOperations,
   paymentMatchingErrors 
 } from "../metrics.js";
+import { PaymentOpsCache } from "./payment-operations-cache.js";
+
+/** Module-level cache shared across all calls in the same process. */
+const defaultCache = new PaymentOpsCache();
 
 /**
  * Check if a payment record matches the expected asset
@@ -80,8 +84,18 @@ export async function findMatchingPayment(horizonClient, {
   memo,
   memoType,
   createdAt,
+  _cache = defaultCache,
 }) {
   const startTime = Date.now();
+  const cacheParams = { recipient, amount: String(amount), assetCode: assetCode ?? "", assetIssuer: assetIssuer ?? "", memo: memo ?? "", memoType: memoType ?? "" };
+
+  // Cache look-up — skip if the result is already known
+  const cached = await _cache.getMatch(cacheParams);
+  if (cached !== null) {
+    _cache.recordThroughput("find_matching_payment", "cached", startTime, "found");
+    return cached;
+  }
+
   const asset = resolveAsset(assetCode, assetIssuer);
   const createdAtMs = createdAt ? new Date(createdAt).getTime() - 60_000 : 0;
 
@@ -137,20 +151,25 @@ export async function findMatchingPayment(horizonClient, {
 
       paymentMatchingOperations.inc({ result: "found" });
 
-      return {
+      const result = {
         id: payment.id,
         transaction_hash: payment.transaction_hash,
         is_multisig: isMultiSig,
         received_amount: payment.amount,
       };
+      await _cache.setMatch(cacheParams, result);
+      _cache.recordThroughput("find_matching_payment", "uncached", startTime, "found");
+      return result;
     }
 
     paymentMatchingOperations.inc({ result: "not_found" });
+    _cache.recordThroughput("find_matching_payment", "uncached", startTime, "not_found");
     return null;
   } catch (err) {
     paymentMatchingErrors.inc({ 
       error_type: err.status || "unknown" 
     });
+    _cache.recordThroughput("find_matching_payment", "uncached", startTime, "error");
     throw err;
   }
 }
@@ -164,7 +183,17 @@ export async function findAnyRecentPayment(horizonClient, {
   assetCode,
   assetIssuer,
   createdAt,
+  _cache = defaultCache,
 }) {
+  const startTime = Date.now();
+  const cacheParams = { recipient, assetCode: assetCode ?? "", assetIssuer: assetIssuer ?? "" };
+
+  const cached = await _cache.getAnyRecent(cacheParams);
+  if (cached !== null) {
+    _cache.recordThroughput("find_any_recent_payment", "cached", startTime, "found");
+    return cached;
+  }
+
   const asset = resolveAsset(assetCode, assetIssuer);
   // Allow 60s of clock skew — reject anything more than 60s before intent creation
   const cutoffMs = createdAt ? new Date(createdAt).getTime() - 60_000 : 0;
@@ -185,13 +214,18 @@ export async function findAnyRecentPayment(horizonClient, {
         if (new Date(payment.created_at).getTime() < cutoffMs) continue;
       }
 
-      return {
+      const result = {
         transaction_hash: payment.transaction_hash,
         received_amount: payment.amount,
       };
+      await _cache.setAnyRecent(cacheParams, result);
+      _cache.recordThroughput("find_any_recent_payment", "uncached", startTime, "found");
+      return result;
     }
+    _cache.recordThroughput("find_any_recent_payment", "uncached", startTime, "not_found");
     return null;
   } catch {
+    _cache.recordThroughput("find_any_recent_payment", "uncached", startTime, "error");
     return null;
   }
 }

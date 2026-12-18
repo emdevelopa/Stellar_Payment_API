@@ -17,6 +17,14 @@ import {
   getCustomer,
   deleteCustomer,
   KycError,
+  sep12KycDlq,
+  sep12DlqKey,
+  recoverSep12KycDlq,
+  scheduleSep12KycRecovery,
+  resetSep12KycRecoveryForTests,
+  sep12KycRegister,
+  resetSep12KycMetrics,
+  isSep12KycRetryable,
 } from "./sep12-kyc.js";
 
 function nowSeconds() {
@@ -343,5 +351,242 @@ describe("error recovery (#592)", () => {
       code: "DB_ERROR",
       httpStatus: 500,
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1696 — retry and dead-letter queue recovery
+// ---------------------------------------------------------------------------
+
+const noSleep = async () => {};
+const silentLogger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+
+function pgError(code, message = `pg ${code}`) {
+  return Object.assign(new Error(message), { code });
+}
+
+async function metric(name, labels = {}) {
+  const m = await sep12KycRegister.getSingleMetric(name).get();
+  const hit = m.values.find((v) =>
+    Object.entries(labels).every(([k, val]) => v.labels[k] === val),
+  );
+  return hit ? hit.value : 0;
+}
+
+function signedPut(kp, fields = goodFields) {
+  const account = kp.publicKey();
+  const timestamp = nowSeconds();
+  const signature = signRequest(kp, { account, timestamp, fields });
+  return { account, timestamp, signature, fields };
+}
+
+describe("retry and DLQ recovery (#1696)", () => {
+  beforeEach(() => {
+    resetSep12KycRecoveryForTests();
+    resetSep12KycMetrics();
+    vi.clearAllMocks();
+    isRetryablePoolError.mockReturnValue(false);
+  });
+
+  it("retries a transient write failure and succeeds without dead-lettering", async () => {
+    const kp = StellarSdk.Keypair.random();
+    isRetryablePoolError.mockImplementation((err) => err?.code === "08006");
+    queryWithRetry
+      .mockRejectedValueOnce(pgError("08006"))
+      .mockResolvedValueOnce({ rows: [{ id: "rec-1", status: "ACCEPTED" }] });
+
+    const result = await putCustomer(signedPut(kp), {
+      sleep: noSleep,
+      random: () => 0,
+      logger: silentLogger,
+      scheduleRecovery: false,
+    });
+
+    expect(result).toEqual({ id: "rec-1", status: "ACCEPTED" });
+    expect(queryWithRetry).toHaveBeenCalledTimes(2);
+    expect(await metric("sep12_kyc_retries_total", { operation: "sep12_put" })).toBe(1);
+    expect(sep12KycDlq.size).toBe(0);
+  });
+
+  it("dead-letters an exhausted transient write with an encrypted payload", async () => {
+    const kp = StellarSdk.Keypair.random();
+    isRetryablePoolError.mockReturnValue(true);
+    queryWithRetry.mockRejectedValue(pgError("08006"));
+    const input = signedPut(kp);
+
+    await expect(
+      putCustomer(input, {
+        sleep: noSleep,
+        random: () => 0,
+        logger: silentLogger,
+        scheduleRecovery: false,
+      }),
+    ).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE", httpStatus: 503, retryable: true });
+
+    const key = sep12DlqKey("put", input.account, "");
+    expect(sep12KycDlq.size).toBe(1);
+    expect(sep12KycDlq.has(key)).toBe(true);
+    const entry = sep12KycDlq._entries.get(key);
+    expect(JSON.stringify(entry)).not.toContain("ada@example.com");
+    expect(entry.payload.enc).toBeTruthy();
+    expect(sep12KycDlq.list()[0]).not.toHaveProperty("payload");
+    expect(await metric("sep12_kyc_dlq_depth")).toBe(1);
+  });
+
+  it("recovers a dead-lettered put and treats a stale put as a no-op", async () => {
+    const kp = StellarSdk.Keypair.random();
+    isRetryablePoolError.mockReturnValue(true);
+    queryWithRetry.mockRejectedValue(pgError("08006"));
+    const input = signedPut(kp);
+    await expect(
+      putCustomer(input, {
+        sleep: noSleep,
+        random: () => 0,
+        logger: silentLogger,
+        scheduleRecovery: false,
+      }),
+    ).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE" });
+
+    const key = sep12DlqKey("put", input.account, "");
+    sep12KycDlq._entries.get(key).nextRetryAt = 0;
+    queryWithRetry.mockReset();
+    queryWithRetry.mockResolvedValue({ rows: [{ id: "rec-1" }] });
+
+    const result = await recoverSep12KycDlq({ query: queryWithRetry });
+    expect(result).toMatchObject({ recovered: 1, failed: 0, exhausted: 0 });
+    expect(sep12KycDlq.size).toBe(0);
+    const [sql, params] = queryWithRetry.mock.calls[0];
+    expect(sql).toContain("ON CONFLICT (stellar_account, memo)");
+    expect(params).toEqual([
+      input.account,
+      "",
+      JSON.stringify(goodFields),
+      "ACCEPTED",
+      input.timestamp,
+    ]);
+
+    // A stale replay (newer record already exists) is a successful no-op.
+    queryWithRetry.mockRejectedValue(pgError("08006"));
+    await expect(
+      putCustomer(input, {
+        sleep: noSleep,
+        random: () => 0,
+        logger: silentLogger,
+        scheduleRecovery: false,
+      }),
+    ).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE" });
+    sep12KycDlq._entries.get(key).nextRetryAt = 0;
+    queryWithRetry.mockReset();
+    queryWithRetry.mockResolvedValue({ rows: [] });
+    expect(await recoverSep12KycDlq({ query: queryWithRetry })).toMatchObject({ recovered: 1 });
+    expect(sep12KycDlq.size).toBe(0);
+  });
+
+  it("dead-letters and conditionally replays a delete", async () => {
+    const kp = StellarSdk.Keypair.random();
+    const account = kp.publicKey();
+    const timestamp = nowSeconds();
+    const signature = signRequest(kp, { account, timestamp, fields: {}, operation: "delete" });
+    isRetryablePoolError.mockReturnValue(true);
+    queryWithRetry.mockRejectedValue(pgError("08006"));
+
+    await expect(
+      deleteCustomer(
+        { account, timestamp, signature },
+        { sleep: noSleep, random: () => 0, logger: silentLogger, scheduleRecovery: false },
+      ),
+    ).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE" });
+
+    const key = sep12DlqKey("delete", account, "");
+    expect(sep12KycDlq.has(key)).toBe(true);
+    sep12KycDlq._entries.get(key).nextRetryAt = 0;
+    queryWithRetry.mockReset();
+    queryWithRetry.mockResolvedValue({ rows: [] });
+
+    expect(await recoverSep12KycDlq({ query: queryWithRetry })).toMatchObject({ recovered: 1 });
+    const [sql, params] = queryWithRetry.mock.calls[0];
+    expect(sql).toContain("signed_at <= $3");
+    expect(params).toEqual([account, "", timestamp]);
+    expect(sep12KycDlq.size).toBe(0);
+  });
+
+  it("does not retry or dead-letter a non-transient failure", async () => {
+    const kp = StellarSdk.Keypair.random();
+    isRetryablePoolError.mockReturnValue(false);
+    queryWithRetry.mockRejectedValue(pgError("23505", "duplicate"));
+
+    await expect(
+      putCustomer(signedPut(kp), {
+        sleep: noSleep,
+        random: () => 0,
+        logger: silentLogger,
+        scheduleRecovery: false,
+      }),
+    ).rejects.toMatchObject({ code: "DB_ERROR", httpStatus: 500 });
+    expect(queryWithRetry).toHaveBeenCalledTimes(1);
+    expect(sep12KycDlq.size).toBe(0);
+  });
+
+  it("isolates a poison-pill recovery failure", async () => {
+    const kp = StellarSdk.Keypair.random();
+    isRetryablePoolError.mockReturnValue(true);
+    queryWithRetry.mockRejectedValue(pgError("08006"));
+    const input = signedPut(kp);
+    await expect(
+      putCustomer(input, {
+        sleep: noSleep,
+        random: () => 0,
+        logger: silentLogger,
+        scheduleRecovery: false,
+      }),
+    ).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE" });
+
+    const key = sep12DlqKey("put", input.account, "");
+    sep12KycDlq._entries.get(key).nextRetryAt = 0;
+    queryWithRetry.mockReset();
+    isRetryablePoolError.mockReturnValue(false);
+    queryWithRetry.mockRejectedValue(pgError("23505", "duplicate"));
+
+    const result = await recoverSep12KycDlq({ query: queryWithRetry });
+    expect(result).toMatchObject({ exhausted: 1, recovered: 0 });
+    expect(sep12KycDlq._entries.get(key).status).toBe("exhausted");
+    expect(sep12KycDlq.size).toBe(1);
+  });
+
+  it("classifies retryable errors and throttles background recovery", async () => {
+    expect(isSep12KycRetryable(null)).toBe(false);
+    expect(isSep12KycRetryable({ retryable: false })).toBe(false);
+    expect(isSep12KycRetryable({ retryable: true })).toBe(true);
+
+    vi.useFakeTimers();
+    try {
+      const kp = StellarSdk.Keypair.random();
+      isRetryablePoolError.mockReturnValue(true);
+      queryWithRetry.mockRejectedValue(pgError("08006"));
+      const input = signedPut(kp);
+      await expect(
+        putCustomer(input, {
+          sleep: noSleep,
+          random: () => 0,
+          logger: silentLogger,
+          scheduleRecovery: false,
+        }),
+      ).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE" });
+      const key = sep12DlqKey("put", input.account, "");
+      sep12KycDlq._entries.get(key).nextRetryAt = 0;
+      queryWithRetry.mockReset();
+      queryWithRetry.mockResolvedValue({ rows: [{ id: "rec-1" }] });
+
+      let now = 5_000_000;
+      expect(scheduleSep12KycRecovery({ query: queryWithRetry, now: () => now, logger: silentLogger })).toBe(true);
+      expect(scheduleSep12KycRecovery({ query: queryWithRetry, now: () => now + 500, logger: silentLogger })).toBe(false);
+      await vi.runAllTimersAsync();
+      expect(sep12KycDlq.size).toBe(0);
+
+      now += 20_000;
+      expect(scheduleSep12KycRecovery({ query: queryWithRetry, now: () => now, logger: silentLogger })).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -23,6 +23,7 @@ import { dbRlsRegister } from "../lib/db-rls-telemetry.js";
 import { validatorRegister } from "../lib/stellar/validators-metrics.js";
 import { paymentDetailsRegister } from "../lib/payment-details-metrics.js";
 import { merchantLifecycleRegister } from "../lib/merchant-lifecycle-metrics.js";
+import { sep12KycRegister } from "../lib/sep12-kyc.js";
 import { logger } from "../lib/logger.js";
 
 const metricRegisters = [
@@ -36,6 +37,7 @@ const metricRegisters = [
   validatorRegister,
   paymentDetailsRegister,
   merchantLifecycleRegister,
+  sep12KycRegister,
 ];
 
 export function createPrometheusRouter(registries = metricRegisters, contentType = register.contentType) {

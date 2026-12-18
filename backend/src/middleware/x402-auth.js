@@ -17,6 +17,14 @@ import { logger } from "../lib/logger.js";
 // Fetched once and cached in memory.
 let _systemMerchant = null;
 
+function sanitizePaymentPayload(payload) {
+  if (!payload || typeof payload !== "object") return null;
+  const txHash = typeof payload.tx_hash === "string" ? payload.tx_hash.trim().toLowerCase() : "";
+  const amount = typeof payload.amount === "string" ? payload.amount.trim() : "";
+  if (!/^[a-f0-9]{64}$/.test(txHash) || !/^\d+(?:\.\d+)?$/.test(amount)) return null;
+  return { ...payload, tx_hash: txHash, amount };
+}
+
 async function getOrCreateSystemMerchant() {
   if (_systemMerchant) return _systemMerchant;
 
@@ -73,7 +81,8 @@ export function x402AuthBridge() {
     if (!jwtSecret) return next();
 
     try {
-      const payload = jwt.verify(token, jwtSecret);
+      const payload = sanitizePaymentPayload(jwt.verify(token, jwtSecret));
+      if (!payload) return next();
 
       // Token is valid — get/create system merchant
       const merchant = await getOrCreateSystemMerchant();

@@ -2,6 +2,7 @@
 
 import React, { useState, useRef, useCallback, useEffect } from "react";
 import dynamic from "next/dynamic";
+import { toast } from "sonner";
 import { Avatar } from "@/components/ui/Avatar";
 import Link from "next/link";
 import { useTranslations } from "next-intl";
@@ -38,10 +39,21 @@ export default function MerchantProfileCard() {
   }, []);
 
   const handleLogout = useCallback(() => {
-    logout();
+    const previousShowDropdown = showDropdown;
+    // Optimistic: close dropdown immediately
     setShowDropdown(false);
-    window.location.href = "/login";
-  }, [logout]);
+    try {
+      logout();
+      window.location.href = "/login";
+    } catch (err) {
+      // Rollback optimistic state on failure
+      setShowDropdown(previousShowDropdown);
+      toast.error("Logout failed: state rolled back", {
+        description: err instanceof Error ? err.message : "Network error",
+        id: "merchant-profile-logout-failure",
+      });
+    }
+  }, [logout, showDropdown]);
 
   // Close dropdown on Escape key if open
   useEffect(() => {

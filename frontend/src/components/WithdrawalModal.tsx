@@ -1,10 +1,13 @@
 "use client";
 
-import React, { useState, useEffect, useRef, useCallback } from "react";
-import { motion, AnimatePresence } from "framer-motion";
+import React, { useState, useEffect, useRef, useCallback, lazy, Suspense } from "react";
 import { toast } from "sonner";
 import { Spinner } from "@/components/ui/Spinner";
 import { useSep24AnchorFlow, SEP24_ERROR_TOAST_ID } from "@/hooks/useSep24AnchorFlow";
+
+// Lazy load framer-motion for bundle splitting (#1674)
+const AnimatePresence = lazy(() => import("framer-motion").then(mod => ({ default: mod.AnimatePresence })));
+const MotionDiv = lazy(() => import("framer-motion").then(mod => ({ default: mod.motion.div })));
 
 export interface WithdrawalModalProps {
   isOpen: boolean;
@@ -32,6 +35,8 @@ export default function WithdrawalModal({
   });
   const [anchorDomain, setAnchorDomain] = useState(DEFAULT_ANCHOR);
   const [selectedAsset, setSelectedAsset] = useState(SUPPORTED_ASSETS[0]);
+  const [optimisticStep, setOptimisticStep] = useState<string | null>(null);
+  const [previousAnchor, setPreviousAnchor] = useState(DEFAULT_ANCHOR);
   const modalRef = useRef<HTMLDivElement>(null);
   const touchStartY = useRef<number | null>(null);
 
@@ -98,26 +103,37 @@ export default function WithdrawalModal({
   }, [isOpen, handleClose]);
 
   const handleStartWithdrawal = async () => {
+    // Optimistic state: capture previous for rollback (#1673)
+    setPreviousAnchor(anchorDomain);
+    setOptimisticStep("CONNECTING");
     try {
       await start({
         anchorDomain,
         assetCode: selectedAsset.code,
         direction: "withdraw",
       });
+      setOptimisticStep(null);
     } catch (err) {
+      // Rollback optimistic state on network failure
+      setOptimisticStep(null);
+      setAnchorDomain(previousAnchor);
       toast.error(err instanceof Error ? err.message : "Withdrawal failed", {
         id: SEP24_ERROR_TOAST_ID,
+        description: "Network error: state rolled back",
       });
     }
   };
 
   if (!isOpen) return null;
 
+  const currentStep = optimisticStep ?? step;
+
   return (
+    <Suspense fallback={<div data-testid="withdrawal-skeleton">Loading…</div>}>
     <AnimatePresence>
       <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center p-0 sm:p-4">
         {/* Backdrop */}
-        <motion.div
+        <MotionDiv
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
@@ -128,7 +144,7 @@ export default function WithdrawalModal({
         />
 
         {/* Modal / Drawer Dialog */}
-        <motion.div
+        <MotionDiv
           ref={modalRef}
           role="dialog"
           aria-modal="true"
@@ -188,7 +204,7 @@ export default function WithdrawalModal({
 
           {/* Content */}
           <div className="p-8">
-            {step === "IDLE" && (
+            {currentStep === "IDLE" && (
               <div className="flex flex-col gap-6">
                 <div className="space-y-2">
                   <label
@@ -267,7 +283,7 @@ export default function WithdrawalModal({
               </div>
             )}
 
-            {(step === "CONNECTING" || step === "AUTH" || step === "SUBMITTING") && (
+            {(currentStep === "CONNECTING" || currentStep === "AUTH" || currentStep === "SUBMITTING") && (
               <div
                 role="status"
                 aria-live="polite"
@@ -288,7 +304,7 @@ export default function WithdrawalModal({
               </div>
             )}
 
-            {step === "READY" && interactiveUrl && (
+            {currentStep === "READY" && interactiveUrl && (
               <div
                 data-testid="withdrawal-interactive-frame"
                 className="h-[500px] w-full overflow-hidden rounded-xl border border-white/10 bg-white/5"
@@ -303,15 +319,16 @@ export default function WithdrawalModal({
           </div>
 
           {/* Footer Info */}
-          {step !== "READY" && (
+          {currentStep !== "READY" && (
             <div className="bg-white/[0.02] p-6 text-center">
               <p className="text-xs text-slate-500">
                 Secured by Stellar Network • SEP-0024 Standard
               </p>
             </div>
           )}
-        </motion.div>
+        </MotionDiv>
       </div>
     </AnimatePresence>
+    </Suspense>
   );
 }

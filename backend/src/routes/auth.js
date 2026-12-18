@@ -39,6 +39,24 @@ export default function createAuthRouter({
 } = {}) {
   const router = express.Router();
 
+  // Structured latency signal for the SEP-0010 endpoints. It records route,
+  // method and status only; request bodies and authentication material stay out
+  // of telemetry.
+  router.use((req, res, next) => {
+    const startedAt = process.hrtime.bigint();
+    res.on("finish", () => {
+      const durationMs = Number(process.hrtime.bigint() - startedAt) / 1e6;
+      logger.info({
+        metric: "sep10_auth_request",
+        route: req.route?.path || req.path,
+        method: req.method,
+        status: res.statusCode,
+        duration_ms: Math.round(durationMs * 100) / 100,
+      }, "sep10 auth request completed");
+    });
+    next();
+  });
+
   /**
    * @swagger
    * /api/auth/login:

@@ -27,6 +27,7 @@ import {
   stopCachePruneTimer,
   startCachePruneTimer,
 } from "./transaction-signer-cache.js";
+import { randomUUID } from "node:crypto";
 import { verifyTransactionSignature } from "./stellar.js";
 import { logger } from "./logger.js";
 import {
@@ -409,6 +410,73 @@ export class DistributedReplayCache {
   }
 
   /**
+   * Atomically claim a txHash and return the owner token for the claim.
+   * The token lets the owning request release its reservation safely if
+   * verification fails; other failures never affect a subsequent claim.
+   *
+   * @param {string} txHash
+   * @returns {Promise<{ claimed: boolean, token: string|null }>}
+   */
+  async claimWithOwner(txHash) {
+    if (!this.redisClient) return { claimed: true, token: null };
+    const token = randomUUID();
+    try {
+      const result = await this.redisClient.set(
+        this._key(txHash),
+        token,
+        "EX",
+        this.ttlSeconds,
+        "NX",
+      );
+      const claimed = result === "OK";
+      return { claimed, token: claimed ? token : null };
+    } catch (err) {
+      logger.warn(
+        { err, txHash },
+        "DistributedReplayCache: owner claim failed — falling back to local cache only",
+      );
+      return { claimed: true, token: null };
+    }
+  }
+
+  /**
+   * Release a reservation only while this caller still owns it.
+   * @param {string} txHash
+   * @param {string|null} token
+   * @returns {Promise<boolean>} True when the reservation was removed.
+   */
+  async release(txHash, token) {
+    if (!this.redisClient || !token) return false;
+    const key = this._key(txHash);
+    try {
+      if (typeof this.redisClient.eval === "function") {
+        let result;
+        try {
+          result = await this.redisClient.eval(RELEASE_REPLAY_CLAIM_SCRIPT, {
+            keys: [key],
+            arguments: [token],
+          });
+        } catch {
+          result = await this.redisClient.eval(
+            RELEASE_REPLAY_CLAIM_SCRIPT, 1, key, token,
+          );
+        }
+        return Number(result) === 1;
+      }
+
+      // Fallback for clients without EVAL support: read first, then delete.
+      if (typeof this.redisClient.get !== "function") return false;
+      const current = await this.redisClient.get(key);
+      if (current !== token) return false;
+      await this.redisClient.del(key);
+      return true;
+    } catch (err) {
+      logger.warn({ err, txHash }, "DistributedReplayCache: reservation release failed");
+      return false;
+    }
+  }
+
+  /**
    * Record a txHash in Redis with the configured TTL.
    * Failures are logged but do not throw — the local cache still protects
    * the current pod.
@@ -462,6 +530,14 @@ const replayCache = new ReplayCache();
  * @type {Map<string, Promise<object>>}
  */
 const inFlightVerifications = new Map();
+
+/**
+ * Lua compare-and-delete used to release a replay reservation only by the
+ * request that owns its token. An expired reservation may already have been
+ * replaced by another request; a plain DEL would erase that owner's claim.
+ */
+export const RELEASE_REPLAY_CLAIM_SCRIPT =
+  'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end';
 
 /**
  * Module-level distributed replay cache. Starts without Redis; call
@@ -627,15 +703,34 @@ export async function verifyTransactionSignatureSecure(txHash, options = {}) {
  * @param {object} options
  * @returns {Promise<{ valid: boolean, reason?: string, replay?: boolean, [key: string]: unknown }>}
  */
+/**
+ * Release the reservation created for this verification. Failure to release
+ * is observable but never turns a successful verification into an error.
+ */
+async function releaseVerificationReservation(normalizedHash, token) {
+  if (!token) return;
+  const released = await distributedReplayCache.release(normalizedHash, token);
+  if (!released) {
+    txSignatureVerificationErrors.inc({ error_type: "reservation_release_failed" });
+  }
+}
+
 async function runVerificationPipeline(normalizedHash, options) {
-  // ── Step 2: Replay detection ───────────────────────────────────────────────
-  // Check local cache first (O(1), no I/O), then Redis (VULN-06 fix: cross-
-  // instance replay protection in horizontally scaled deployments).
+  // ── Step 2: Atomic replay reservation ─────────────────────────────────────
+  // A SET NX claim is the commit point for the "not yet verified" state: only
+  // one process may verify a given hash at a time. The token is kept so a
+  // failed verification can roll the reservation back without deleting a
+  // newer claim created by a different request.
   replayCache.prune();
   const localReplay = replayCache.has(normalizedHash);
-  const distributedReplay = localReplay
-    ? false
-    : !(await distributedReplayCache.claim(normalizedHash));
+  let reservationToken = null;
+  let distributedReplay = false;
+
+  if (!localReplay) {
+    const claim = await distributedReplayCache.claimWithOwner(normalizedHash);
+    distributedReplay = !claim.claimed;
+    reservationToken = claim.token;
+  }
 
   if (localReplay || distributedReplay) {
     txSignatureReplayAttempts.inc();
@@ -647,59 +742,77 @@ async function runVerificationPipeline(normalizedHash, options) {
     return { valid: false, reason: "replay: txHash was already verified", replay: true };
   }
 
-  // ── Step 3: Verification cache lookup ──────────────────────────────────────
-  const cache = getTransactionSignerCache();
-  const cached = await cache.get(normalizedHash);
-  if (cached.hit) {
-    // NPE-10: cached.result can theoretically be null if the cache entry was
-    // evicted or corrupted between the hit flag being set and the result being
-    // read (e.g. NPE-08 guard rejecting a malformed Redis payload).  Fall
-    // through to a fresh verification rather than returning null to callers.
-    if (cached.result == null) {
-      logger.warn(
-        { txHash: normalizedHash },
-        "TransactionSigner: cache hit but result is null — falling through to fresh verification",
-      );
-    } else {
-      if (!cached.result.valid) {
-        await distributedReplayCache.delete(normalizedHash);
-      } else {
-        replayCache.record(normalizedHash);
-      }
-      txSignatureVerificationTotal.inc({ outcome: cached.result?.valid ? "valid" : "invalid" });
-      logger.debug(
-        { txHash: normalizedHash, cached: true },
-        "TransactionSigner: returning cached verification result",
-      );
-      return cached.result;
-    }
-  }
-
-  // ── Step 4: Core cryptographic verification ────────────────────────────────
-  let result;
   try {
-    result = await verifyTransactionSignature(normalizedHash, options);
+    // ── Step 3: Verification cache lookup ────────────────────────────────────
+    const cache = getTransactionSignerCache();
+    const cached = await cache.get(normalizedHash);
+    if (cached.hit) {
+      // NPE-10: cached.result can theoretically be null if the cache entry was
+      // evicted or corrupted between the hit flag being set and the result being
+      // read (e.g. NPE-08 guard rejecting a malformed Redis payload).  Fall
+      // through to a fresh verification rather than returning null to callers.
+      if (cached.result == null) {
+        logger.warn(
+          { txHash: normalizedHash },
+          "TransactionSigner: cache hit but result is null — falling through to fresh verification",
+        );
+      } else {
+        if (!cached.result.valid) {
+          await releaseVerificationReservation(normalizedHash, reservationToken);
+          await distributedReplayCache.delete(normalizedHash);
+        } else {
+          replayCache.record(normalizedHash);
+        }
+        txSignatureVerificationTotal.inc({ outcome: cached.result?.valid ? "valid" : "invalid" });
+        logger.debug(
+          { txHash: normalizedHash, cached: true },
+          "TransactionSigner: returning cached verification result",
+        );
+        return cached.result;
+      }
+    }
+
+    // ── Step 4: Core cryptographic verification ──────────────────────────────
+    let result;
+    try {
+      result = await verifyTransactionSignature(normalizedHash, options);
+    } catch (err) {
+      await releaseVerificationReservation(normalizedHash, reservationToken);
+      return recordVerificationException(normalizedHash, err);
+    }
+
+    const finalResult = result ?? { valid: false, reason: "verifier returned no result" };
+
+    if (!finalResult.valid) {
+      await releaseVerificationReservation(normalizedHash, reservationToken);
+      await distributedReplayCache.delete(normalizedHash);
+    }
+
+    // ── Step 5: Cache the result ─────────────────────────────────────────────
+    // A cache outage must not discard a successful verification: the replay
+    // claim itself is authoritative until its TTL expires.
+    try {
+      await cache.set(normalizedHash, finalResult, !!finalResult.valid);
+    } catch (err) {
+      txSignatureVerificationErrors.inc({ error_type: "cache_write_failed" });
+      logger.warn(
+        { err, txHash: normalizedHash },
+        "TransactionSigner: verification cache write failed — continuing with authoritative result",
+      );
+    }
+
+    // ── Step 6: Metrics and logging ──────────────────────────────────────────
+    if (finalResult.valid) {
+      recordVerificationSuccess(normalizedHash, finalResult);
+    } else {
+      recordVerificationFailure(normalizedHash, finalResult);
+    }
+
+    return finalResult;
   } catch (err) {
+    await releaseVerificationReservation(normalizedHash, reservationToken);
     return recordVerificationException(normalizedHash, err);
   }
-
-  const finalResult = result ?? { valid: false, reason: "verifier returned no result" };
-
-  if (!finalResult.valid) {
-    await distributedReplayCache.delete(normalizedHash);
-  }
-
-  // ── Step 5: Cache the result ───────────────────────────────────────────────
-  await cache.set(normalizedHash, finalResult, !!finalResult.valid);
-
-  // ── Step 6: Metrics and logging ────────────────────────────────────────────
-  if (finalResult.valid) {
-    recordVerificationSuccess(normalizedHash, finalResult);
-  } else {
-    recordVerificationFailure(normalizedHash, finalResult);
-  }
-
-  return finalResult;
 }
 
 // ── Replay Cache Exports (Testing) ───────────────────────────────────────────

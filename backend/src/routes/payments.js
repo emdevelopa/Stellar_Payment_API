@@ -76,8 +76,6 @@ import {
 } from "../lib/stellar.js";
 
 
-const pathPaymentQuoteRateLimit = createPathPaymentQuoteRateLimit();
-
 const defaultVerifyPaymentRateLimit = createVerifyPaymentRateLimit();
 
 function isSignatureVerificationAccepted(result) {
@@ -165,6 +163,10 @@ function createPaymentsRouter({
 } = {}) {
   const router = express.Router();
   const createPaymentRateLimit = createCreatePaymentRateLimit({ redisClient });
+  const pathPaymentQuoteRateLimit = createPathPaymentQuoteRateLimit({
+    redisClient,
+    autoRecovery: true,
+  });
 
   /**
    * @swagger

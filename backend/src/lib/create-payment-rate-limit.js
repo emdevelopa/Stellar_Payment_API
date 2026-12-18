@@ -1,12 +1,24 @@
 import { createHash } from "node:crypto";
 import rateLimit, { ipKeyGenerator } from "express-rate-limit";
-import { RedisStore } from "rate-limit-redis";
+import {
+  createAtomicRateLimitStore,
+  createRateLimitTelemetry,
+  createRedisRateLimitStore,
+} from "./rate-limit-distributed.js";
+import { rateLimitExceededTotal, rateLimitRequestsTotal } from "./metrics.js";
 
 const DEFAULT_CREATE_PAYMENT_RATE_LIMIT_MAX = 50;
 const DEFAULT_CREATE_PAYMENT_RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const CREATE_PAYMENT_RATE_LIMIT_ERROR =
   "Too many create payment requests, please try again later.";
 export const CREATE_PAYMENT_RATE_LIMIT_REDIS_PREFIX = "rl:create-payment:";
+
+const telemetry = createRateLimitTelemetry("create-payment");
+
+/** Expose throughput and decision counters for health checks and tests. */
+export function getCreatePaymentRateLimitTelemetry(now) {
+  return telemetry.snapshot(now);
+}
 
 function parsePositiveInteger(value, fallback) {
   if (value === undefined || value === null || value === "") {
@@ -50,6 +62,13 @@ export function getCreatePaymentRateLimitKey(req) {
   return ipKeyGenerator(req.ip ?? req.socket?.remoteAddress ?? "unknown-ip");
 }
 
+export function getCreatePaymentRateLimitIdentityType(req) {
+  const headerKey = req?.get?.("x-api-key");
+  if (typeof headerKey === "string" && headerKey.trim()) return "api_key";
+  if (req?.merchant?.id) return "merchant";
+  return "ip";
+}
+
 export function getRetryAfterSeconds(resetTime, now = new Date(), windowMs = DEFAULT_CREATE_PAYMENT_RATE_LIMIT_WINDOW_MS) {
   if (!(resetTime instanceof Date) || Number.isNaN(resetTime.getTime())) {
     return Math.max(1, Math.ceil(windowMs / 1000));
@@ -64,15 +83,17 @@ export function createCreatePaymentRateLimit({
   limiterFactory = rateLimit,
   redisClient,
   store,
-  StoreClass = RedisStore,
+  StoreClass,
 } = {}) {
   const config = getCreatePaymentRateLimitConfig(env);
-  const rateLimitStore = store ?? (redisClient?.isOpen
-    ? new StoreClass({
-        sendCommand: (...args) => redisClient.sendCommand(args),
-        prefix: CREATE_PAYMENT_RATE_LIMIT_REDIS_PREFIX,
-      })
-    : undefined);
+  const distributedStore = store ?? createRedisRateLimitStore({
+    redisClient,
+    prefix: CREATE_PAYMENT_RATE_LIMIT_REDIS_PREFIX,
+    StoreClass,
+  });
+  const rateLimitStore = createAtomicRateLimitStore(distributedStore, {
+    onOperation: telemetry.recordStoreOperation,
+  });
 
   return limiterFactory({
     windowMs: config.windowMs,
@@ -84,6 +105,10 @@ export function createCreatePaymentRateLimit({
     validate: { ip: false },
     keyGenerator: getCreatePaymentRateLimitKey,
     requestWasSuccessful(req, res) {
+      const outcome = res.statusCode < 400 ? "allowed" : "errors";
+      telemetry.recordDecision(outcome);
+      rateLimitRequestsTotal.inc({ endpoint: "create-payment", type: getCreatePaymentRateLimitIdentityType(req) });
+
       if (typeof req.rateLimit?.limit === "number") {
         res.set("X-RateLimit-Limit", String(req.rateLimit.limit));
       }
@@ -103,6 +128,9 @@ export function createCreatePaymentRateLimit({
       return res.statusCode < 400;
     },
     handler(req, res) {
+      telemetry.recordDecision("blocked");
+      rateLimitExceededTotal.inc({ endpoint: "create-payment", type: getCreatePaymentRateLimitIdentityType(req) });
+
       const retryAfterSeconds = getRetryAfterSeconds(
         req.rateLimit?.resetTime,
         new Date(),

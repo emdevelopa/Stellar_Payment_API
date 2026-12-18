@@ -393,6 +393,9 @@ router.post('/validate-asset',
   },
   [
     body('assetCode')
+      .isString()
+      .withMessage('Asset code must be a string')
+      .trim()
       .notEmpty()
       .custom((value) => {
         if (!isValidAssetCode(value)) {
@@ -402,6 +405,9 @@ router.post('/validate-asset',
       }),
     body('assetIssuer')
       .optional()
+      .isString()
+      .withMessage('Asset issuer must be a string')
+      .trim()
       .custom((value) => {
         if (value && !isValidStellarAccountId(value)) {
           throw new Error('Asset issuer must be a valid Stellar public key');

@@ -367,14 +367,14 @@ export const authChallengeSchema = z.object({
   }, "callback_url must be a valid URL"),
   client_id: paymentBaseSchema.shape.client_id,
   metadata: z.unknown().optional(),
-});
+}).strict();
 
 export const authVerifySchema = z.object({
   transaction: z.string({
     required_error: "Transaction XDR required",
     invalid_type_error: "Transaction must be a string",
   }),
-});
+}).strict();
 
 // ─── Webhook Schemas ───────────────────────────────────────────────────────
 

@@ -129,7 +129,12 @@ export class TrustlineSignatureVerifier {
     const { expectedOperation = "changeTrust", skipCache = false } =
       normalizedOptions;
 
-    if (skipCache || !txHash || typeof txHash !== "string") {
+    if (
+      skipCache ||
+      !txHash ||
+      typeof txHash !== "string" ||
+      txHash.trim().length === 0
+    ) {
       return this._verifyTrustlineSignature(txHash, normalizedOptions);
     }
 
@@ -146,7 +151,7 @@ export class TrustlineSignatureVerifier {
     const verificationStart = Date.now();
     const cacheGeneration = this.cacheGeneration;
     try {
-      if (!txHash || typeof txHash !== "string") {
+      if (!txHash || typeof txHash !== "string" || txHash.trim().length === 0) {
         throw new Error(
           "Invalid transaction hash provided for trustline verification",
         );
@@ -221,6 +226,10 @@ export class TrustlineSignatureVerifier {
 
       return result;
     } catch (error) {
+      logger.error(
+        { err: error, txHash },
+        "Trustline signature verification error",
+      );
       recordTrustlineSignatureVerification(
         "error",
         (Date.now() - verificationStart) / 1000,
@@ -291,16 +300,42 @@ export class TrustlineSignatureVerifier {
 
       if (op.type === "changeTrust") {
         const asset = op.asset;
+        if (!asset || typeof asset.isNative !== "function") {
+          return {
+            valid: false,
+            reason: "Unsupported or malformed asset in changeTrust operation",
+          };
+        }
         if (asset.isNative()) {
           return {
             valid: false,
             reason: "Native asset trustlines are not allowed",
           };
         }
+        if (
+          typeof asset.getCode !== "function" ||
+          typeof asset.getIssuer !== "function"
+        ) {
+          return {
+            valid: false,
+            reason: "Unsupported asset type in changeTrust operation",
+          };
+        }
 
         assetCode = asset.getCode();
         assetIssuer = asset.getIssuer();
         limit = op.limit;
+
+        if (
+          limit !== undefined &&
+          limit !== null &&
+          (Number.isNaN(Number(limit)) || Number(limit) < 0)
+        ) {
+          return {
+            valid: false,
+            reason: `Invalid trustline limit in changeTrust operation: ${limit}`,
+          };
+        }
 
         // Validate asset code and issuer
         if (!isValidAssetCode(assetCode)) {
@@ -929,8 +964,11 @@ export class TrustlineErrorRecovery {
       if (fallback) {
         try {
           return await fallback(cbError);
-        } catch (_) {
-          /* fall through to throw */
+        } catch (fallbackErr) {
+          logger.warn(
+            { err: fallbackErr, context },
+            "Trustline recovery fallback failed while circuit breaker open",
+          );
         }
       }
       throw cbError;
@@ -938,8 +976,6 @@ export class TrustlineErrorRecovery {
 
     // Half-open probes run exactly once (maxAttempts=1, no retry)
     const effectiveMaxAttempts = disposition === "probe" ? 1 : maxAttempts;
-
-    let lastError = null;
 
     for (let attempt = 1; attempt <= effectiveMaxAttempts; attempt++) {
       try {
@@ -952,8 +988,6 @@ export class TrustlineErrorRecovery {
         this._recordSuccess(context);
         return result;
       } catch (error) {
-        lastError = error;
-
         const errorClass = this.classifyError(error);
 
         if (!errorClass.retryable || attempt === effectiveMaxAttempts) {
@@ -965,54 +999,53 @@ export class TrustlineErrorRecovery {
             errorClass,
           );
 
-          // Push to dead-letter queue for non-retryable terminal failures
-          if (!errorClass.retryable) {
-            this._pushToDeadLetterQueue({
+          logger.error(
+            {
+              err: error,
               context,
-              errorType: errorClass.type,
-              errorMessage: error?.message,
               attempts: attempt,
-            });
-          }
+              errorType: errorClass.type,
+              retryable: errorClass.retryable,
+            },
+            "Trustline operation failed terminally",
+          );
+
+          // Push terminal failures (non-retryable or retries exhausted) to DLQ
+          this._pushToDeadLetterQueue({
+            context,
+            errorType: errorClass.type,
+            errorMessage: error?.message,
+            attempts: attempt,
+          });
 
           if (fallback) {
             try {
               return await fallback(enhanced);
-            } catch (_) {
-              /* fall through to throw */
+            } catch (fallbackErr) {
+              logger.warn(
+                { err: fallbackErr, context },
+                "Trustline recovery fallback failed",
+              );
             }
           }
           throw enhanced;
         }
 
         const delay = this.calculateRetryDelay(attempt, errorClass.priority);
+        logger.warn(
+          {
+            err: error,
+            context,
+            attempt,
+            maxAttempts: effectiveMaxAttempts,
+            delayMs: Math.round(delay),
+            errorType: errorClass.type,
+          },
+          "Retrying trustline operation after transient failure",
+        );
         await this.sleep(delay);
       }
     }
-
-    this._recordFailure(context, lastError);
-    const finalEnhanced = this.enhanceError(
-      lastError,
-      context,
-      effectiveMaxAttempts,
-      this.classifyError(lastError),
-    );
-
-    this._pushToDeadLetterQueue({
-      context,
-      errorType: this.classifyError(lastError).type,
-      errorMessage: lastError?.message,
-      attempts: effectiveMaxAttempts,
-    });
-
-    if (fallback) {
-      try {
-        return await fallback(finalEnhanced);
-      } catch (_) {
-        /* fall through to throw */
-      }
-    }
-    throw finalEnhanced;
   }
 
   // ─── Error Classification ─────────────────────────────────────────────────
@@ -1690,6 +1723,9 @@ export class TrustlineQueryOptimizer {
       dateTo = null,
     } = options;
 
+    const safeLimit = Math.min(Math.max(1, Math.floor(Number(limit) || 100)), 1000);
+    const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
+
     let whereConditions = [
       "p.merchant_id = $1",
       "p.asset = $2",
@@ -1749,7 +1785,7 @@ export class TrustlineQueryOptimizer {
       LIMIT $${paramIndex} OFFSET $${paramIndex + 1}
     `;
 
-    params.push(limit, offset);
+    params.push(safeLimit, safeOffset);
 
     return TrustlineErrorRecovery.executeWithRecovery(
       () => queryWithRetry(query, params),

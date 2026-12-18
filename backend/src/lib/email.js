@@ -2,6 +2,145 @@ import { Resend } from "resend";
 import { logger as defaultLogger } from "./logger.js";
 import { retryWithBackoff, resolveBackoffOptions } from "./backoff-retry.js";
 import { isRetryableSessionError } from "./payment-session-retry.js";
+import { connectRedisClient } from "./redis.js";
+
+// ---------------------------------------------------------------------------
+// Input validation & sanitization (#1636)
+// ---------------------------------------------------------------------------
+
+/** RFC-ish email local@domain check (pragmatic, rejects header injection). */
+const EMAIL_ADDRESS_RE = /^[^\s@,;:<>"'\\]+@[^\s@.,;:<>"'\\]+(?:\.[^\s@.,;:<>"'\\]+)+$/;
+const MAX_SUBJECT_LENGTH = 200;
+const MAX_HTML_LENGTH = 512_000;
+const MAX_TO_LENGTH = 254;
+
+/**
+ * Strip CR/LF and control chars that could enable SMTP header injection,
+ * and collapse whitespace runs.
+ */
+export function sanitizeHeaderText(value) {
+  if (typeof value !== "string") return "";
+  return value
+    .replace(/[\r\n\u2028\u2029\u0000-\u001F\u007F]+/g, " ")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
+}
+
+/** Remove nulls and other disallowed control characters from HTML bodies. */
+export function sanitizeEmailHtml(html) {
+  if (typeof html !== "string") return "";
+  return html
+    .replace(/\u0000/g, "")
+    .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "");
+}
+
+/**
+ * Validate and sanitize a single email payload.
+ * @returns {{ ok: true, value: { to: string, subject: string, html: string } } | { ok: false, error: TypeError }}
+ */
+export function validateEmailMessage(message) {
+  if (!message || typeof message !== "object") {
+    return { ok: false, error: new TypeError("email: message must be an object") };
+  }
+  const to = typeof message.to === "string" ? message.to.trim() : "";
+  if (!to || to.length > MAX_TO_LENGTH || !EMAIL_ADDRESS_RE.test(to)) {
+    return { ok: false, error: new TypeError("email: `to` must be a valid email address") };
+  }
+  const subject = sanitizeHeaderText(message.subject);
+  if (!subject) {
+    return { ok: false, error: new TypeError("email: `subject` must be a non-empty string") };
+  }
+  if (subject.length > MAX_SUBJECT_LENGTH) {
+    return { ok: false, error: new TypeError("email: `subject` exceeds " + MAX_SUBJECT_LENGTH + " characters") };
+  }
+  const html = sanitizeEmailHtml(message.html);
+  if (!html || html.length > MAX_HTML_LENGTH) {
+    return { ok: false, error: new TypeError("email: `html` must be a non-empty string within size limits") };
+  }
+  return { ok: true, value: { to, subject, html } };
+}
+
+// ---------------------------------------------------------------------------
+// Distributed Redis caching + throughput telemetry (#1637)
+// ---------------------------------------------------------------------------
+
+const EMAIL_CACHE_PREFIX = "email:send:";
+const EMAIL_CACHE_TTL_SEC = 90;
+
+/** In-process throughput counters (durable mirrors optionally flushed to Redis). */
+const throughput = {
+  attempted: 0,
+  sent: 0,
+  failed: 0,
+  cacheHits: 0,
+  validationRejected: 0,
+  inFlight: 0,
+  totalDurationMs: 0,
+};
+
+export function getEmailThroughputSnapshot() {
+  return { ...throughput };
+}
+
+/** Test hook — reset counters between cases. */
+export function resetEmailThroughputSnapshot() {
+  throughput.attempted = 0;
+  throughput.sent = 0;
+  throughput.failed = 0;
+  throughput.cacheHits = 0;
+  throughput.validationRejected = 0;
+  throughput.inFlight = 0;
+  throughput.totalDurationMs = 0;
+}
+
+function cacheKeyFor({ to, subject, html }) {
+  // Cheap stable key: length + prefix of body avoids hashing megabytes.
+  return `${EMAIL_CACHE_PREFIX}${to}|${subject}|${html.length}|${html.slice(0, 64)}`;
+}
+
+async function getRedisSafe() {
+  try {
+    return await connectRedisClient();
+  } catch {
+    return null;
+  }
+}
+
+/** True when an identical send was already recorded in Redis within the TTL. */
+export async function wasRecentlySent(payload, client = null) {
+  const redis = client ?? (await getRedisSafe());
+  if (!redis?.get) return false;
+  try {
+    const hit = await redis.get(cacheKeyFor(payload));
+    return Boolean(hit);
+  } catch {
+    return false;
+  }
+}
+
+/** Mark payload as sent so short-window duplicate delivery can be skipped. */
+export async function markRecentlySent(payload, client = null) {
+  const redis = client ?? (await getRedisSafe());
+  if (!redis?.set) return;
+  try {
+    await redis.set(cacheKeyFor(payload), "1", { EX: EMAIL_CACHE_TTL_SEC });
+  } catch {
+    // Cache is best-effort; never fail the send path.
+  }
+}
+
+/** Publish throughput counters to Redis for multi-instance visibility. */
+export async function flushEmailThroughput(client = null) {
+  const redis = client ?? (await getRedisSafe());
+  if (!redis?.set) return;
+  try {
+    await redis.set("email:throughput", JSON.stringify(getEmailThroughputSnapshot()), {
+      EX: 60,
+    });
+  } catch {
+    // best-effort
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Resend client (lazy singleton)
@@ -108,14 +247,28 @@ function isRetryableEmailError(err) {
 export async function sendReceiptEmail({ to, subject, html }, ctx = {}) {
   const log = ctx.logger ?? defaultLogger;
 
-  if (!to || typeof to !== "string") {
-    return { ok: false, error: new TypeError("sendReceiptEmail: `to` must be a non-empty string") };
+  const validated = validateEmailMessage({ to, subject, html });
+  if (!validated.ok) {
+    throughput.validationRejected += 1;
+    return { ok: false, error: validated.error };
+  }
+  const payload = validated.value;
+
+  // Distributed short-window dedup cache — skip identical payload within TTL.
+  const redisClient = ctx.redis ?? null;
+  if (await wasRecentlySent(payload, redisClient)) {
+    throughput.cacheHits += 1;
+    void flushEmailThroughput(redisClient);
+    log.info({ to: payload.to }, "sendReceiptEmail: skipped duplicate (redis cache)");
+    return { ok: true, attempts: 0, cached: true };
   }
 
   const resolved = resolveBackoffOptions(ctx.retryOptions ?? {}, process.env, EMAIL_RETRY_SPEC);
   const semaphore = getSemaphore();
   const start = Date.now();
   let attempts = 0;
+  throughput.attempted += 1;
+  throughput.inFlight += 1;
 
   await semaphore.acquire();
   try {
@@ -125,9 +278,9 @@ export async function sendReceiptEmail({ to, subject, html }, ctx = {}) {
         const client = getClient();
         const { error } = await client.emails.send({
           from: FROM_ADDRESS,
-          to,
-          subject,
-          html,
+          to: payload.to,
+          subject: payload.subject,
+          html: payload.html,
         });
         if (error) {
           const err = Object.assign(new Error(error.message ?? "Resend API error"), error);
@@ -138,27 +291,37 @@ export async function sendReceiptEmail({ to, subject, html }, ctx = {}) {
         resolved,
         label: "sendReceiptEmail",
         shouldRetry: isRetryableEmailError,
-        context: { to },
+        context: { to: payload.to },
         logger: log,
       },
     );
 
     void result; // retryWithBackoff returns undefined here (void function)
-    log.info({ to, durationMs: Date.now() - start, attempts }, "Receipt email sent");
+    const durationMs = Date.now() - start;
+    throughput.sent += 1;
+    throughput.totalDurationMs += durationMs;
+    void markRecentlySent(payload, redisClient);
+    void flushEmailThroughput(redisClient);
+    log.info({ to: payload.to, durationMs, attempts }, "Receipt email sent");
     return { ok: true, attempts };
   } catch (err) {
+    const durationMs = Date.now() - start;
+    throughput.failed += 1;
+    throughput.totalDurationMs += durationMs;
+    void flushEmailThroughput(redisClient);
     log.error(
-      { to, durationMs: Date.now() - start, attempts, err: err?.message },
+      { to: payload.to, durationMs, attempts, err: err?.message },
       "Receipt email failed",
     );
     return { ok: false, error: err, attempts };
   } finally {
+    throughput.inFlight -= 1;
     semaphore.release();
   }
 }
 
 // ---------------------------------------------------------------------------
-// Batch send — validates all recipients first, then dispatches atomically
+// Batch send â€” validates all recipients first, then dispatches atomically
 // ---------------------------------------------------------------------------
 
 /**
@@ -192,14 +355,15 @@ export async function sendBatchEmails(messages, ctx = {}) {
 
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i];
-    if (!msg || typeof msg.to !== "string" || !msg.to) {
+    const validated = validateEmailMessage(msg);
+    if (!validated.ok) {
       validationFailures.push({
         index: i,
         to: msg?.to ?? "",
-        error: new TypeError(`messages[${i}]: \`to\` must be a non-empty string`),
+        error: validated.error,
       });
     } else {
-      eligible.push({ index: i, msg });
+      eligible.push({ index: i, msg: validated.value });
     }
   }
 
@@ -226,7 +390,7 @@ export async function sendBatchEmails(messages, ctx = {}) {
 
   for (const outcome of dispatchResults) {
     // Promise.allSettled only rejects if sendReceiptEmail itself throws, which
-    // it is not designed to do — it always returns {ok, error}. Guard anyway.
+    // it is not designed to do â€” it always returns {ok, error}. Guard anyway.
     if (outcome.status === "rejected") {
       // We cannot recover the index here; mark as unknown
       sendFailures.push({ index: -1, to: "unknown", error: outcome.reason });

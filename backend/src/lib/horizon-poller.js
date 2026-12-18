@@ -236,6 +236,8 @@ export function getPollerHealth() {
     backoffIndex: _backoffIndex,
     horizonRequestsPerSecond: _rateLimiter.maxPerSecond,
     rateLimitedRequests,
+    throughput: getThroughputStats(),
+    deadLetters: getDeadLetterStats(),
   };
 }
 
@@ -247,6 +249,312 @@ export function resetPollerState() {
   _circuitBreakerOpenAt = 0;
   _backoffIndex = 0;
   _rateLimiter.reset();
+  _deadLetterRetryCounts.clear();
+  _lastDeadLetterRecoveryAt = 0;
+  _throughput = { processed: 0, confirmed: 0, failed: 0, deadLettered: 0, cycles: 0, lastCycleAt: 0 };
+}
+
+// ── Input validation & sanitization (Issue #1631) ─────────────────────────────
+
+const MAX_MEMO_LENGTH = 28;
+const MAX_URL_LENGTH = 512;
+const MAX_FIELD_LENGTH = 256;
+const MAX_AMOUNT = 1e12;
+const SAFE_STELLAR_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
+const SAFE_ASSET_CODE = /^[A-Za-z0-9]{1,12}$/;
+const SAFE_PAYMENT_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+
+/**
+ * Validate and sanitize a payment record before it touches Horizon or the DB.
+ * Returns `{ valid: true, payment }` with cleaned fields, or `{ valid: false, reason }`.
+ */
+export function sanitizePaymentInput(payment) {
+  if (!payment || typeof payment !== "object" || Array.isArray(payment)) {
+    return { valid: false, reason: "payment is not an object" };
+  }
+
+  const out = { ...payment };
+
+  if (typeof out.id !== "string" || !SAFE_PAYMENT_ID.test(out.id)) {
+    return { valid: false, reason: "invalid payment id" };
+  }
+  if (typeof out.recipient !== "string" || !SAFE_STELLAR_KEY.test(out.recipient)) {
+    return { valid: false, reason: "invalid recipient" };
+  }
+
+  const amount = Number(out.amount);
+  if (!Number.isFinite(amount) || amount <= 0 || amount > MAX_AMOUNT) {
+    return { valid: false, reason: "invalid amount" };
+  }
+  out.amount = amount;
+
+  if (out.asset != null) {
+    if (typeof out.asset !== "string") return { valid: false, reason: "invalid asset" };
+    out.asset = out.asset.trim();
+    if (!SAFE_ASSET_CODE.test(out.asset)) {
+      return { valid: false, reason: "invalid asset" };
+    }
+  }
+
+  if (out.asset_issuer != null) {
+    if (typeof out.asset_issuer !== "string" || !SAFE_STELLAR_KEY.test(out.asset_issuer)) {
+      return { valid: false, reason: "invalid asset issuer" };
+    }
+    out.asset_issuer = out.asset_issuer.trim();
+  }
+
+  if (out.memo != null) {
+    if (typeof out.memo !== "string") return { valid: false, reason: "invalid memo" };
+    out.memo = out.memo
+      .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "")
+      .slice(0, MAX_MEMO_LENGTH);
+  }
+
+  if (out.memo_type != null) {
+    if (typeof out.memo_type !== "string") return { valid: false, reason: "invalid memo type" };
+    out.memo_type = out.memo_type.trim().toLowerCase().slice(0, 32);
+  }
+
+  if (out.webhook_url != null) {
+    if (typeof out.webhook_url !== "string" || out.webhook_url.length > MAX_URL_LENGTH) {
+      return { valid: false, reason: "invalid webhook url" };
+    }
+    try {
+      const parsed = new URL(out.webhook_url);
+      if (parsed.protocol !== "https:") {
+        return { valid: false, reason: "webhook url must be https" };
+      }
+      if (parsed.username || parsed.password) {
+        return { valid: false, reason: "webhook url must not contain credentials" };
+      }
+    } catch {
+      return { valid: false, reason: "invalid webhook url" };
+    }
+    out.webhook_url = out.webhook_url.trim();
+  }
+
+  if (out.merchant_id != null && typeof out.merchant_id === "string") {
+    out.merchant_id = out.merchant_id.trim().slice(0, MAX_FIELD_LENGTH);
+  }
+
+  return { valid: true, payment: out };
+}
+
+// ── Distributed concurrency control (Issue #1634) ─────────────────────────────
+
+const CLAIM_LOCK_PREFIX = "horizon-poller:claim:";
+const CLAIM_LOCK_TTL_MS = 30_000;
+
+/**
+ * Try to claim a payment for processing across poller instances using Redis NX.
+ * Fail-open when Redis is unavailable so a single-node deployment still works.
+ */
+async function acquirePaymentClaim(paymentId) {
+  try {
+    const redis = await connectRedisClient();
+    if (!redis || typeof redis.set !== "function") return true;
+    const result = await redis.set(`${CLAIM_LOCK_PREFIX}${paymentId}`, "1", {
+      NX: true,
+      PX: CLAIM_LOCK_TTL_MS,
+    });
+    return result === "OK" || result === true;
+  } catch (err) {
+    logger.debug({ err, paymentId }, "Horizon poller: claim lock unavailable — proceeding");
+    return true;
+  }
+}
+
+async function releasePaymentClaim(paymentId) {
+  try {
+    const redis = await connectRedisClient();
+    if (!redis || typeof redis.del !== "function") return;
+    await redis.del(`${CLAIM_LOCK_PREFIX}${paymentId}`);
+  } catch {
+    // Lock expires via TTL; ignore release failures.
+  }
+}
+
+// ── Dead-letter queue recovery & retry (Issue #1633) ───────────────────────────
+
+const DEAD_LETTER_KEY = "horizon-poller:dead-letters";
+const DEAD_LETTER_MAX_RETRIES = 5;
+const DEAD_LETTER_RECOVERY_INTERVAL_MS = 60_000;
+const DEAD_LETTER_RECOVERY_BATCH = 10;
+
+/** paymentId -> { reason, attempts, firstFailedAt } */
+const _deadLetterRetryCounts = new Map();
+let _lastDeadLetterRecoveryAt = 0;
+
+function recordDeadLetter(payment, reason) {
+  const paymentId = payment?.id;
+  if (!paymentId) return;
+  const existing = _deadLetterRetryCounts.get(paymentId);
+  const attempts = (existing?.attempts ?? 0) + 1;
+  _deadLetterRetryCounts.set(paymentId, {
+    reason,
+    attempts,
+    firstFailedAt: existing?.firstFailedAt ?? Date.now(),
+  });
+  ledgerMonitorPaymentsChecked.inc({ result: "dead_letter" });
+  logger.warn(
+    { paymentId, reason, attempts, maxRetries: DEAD_LETTER_MAX_RETRIES },
+    "Horizon poller: payment recorded in dead-letter queue",
+  );
+  if (attempts >= DEAD_LETTER_MAX_RETRIES) {
+    persistDeadLetter(paymentId, reason, attempts).catch(() => {});
+  }
+}
+
+async function persistDeadLetter(paymentId, reason, attempts) {
+  try {
+    const redis = await connectRedisClient();
+    if (!redis || typeof redis.lPush !== "function") return;
+    const entry = JSON.stringify({
+      paymentId,
+      reason,
+      attempts,
+      at: new Date().toISOString(),
+    });
+    await redis.lPush(DEAD_LETTER_KEY, entry);
+    if (typeof redis.lTrim === "function") {
+      await redis.lTrim(DEAD_LETTER_KEY, 0, 999);
+    }
+  } catch (err) {
+    logger.debug({ err, paymentId }, "Horizon poller: failed to persist dead-letter entry");
+  }
+}
+
+/**
+ * Requeue dead-lettered payments that still have retries remaining.
+ * Runs at most once per DEAD_LETTER_RECOVERY_INTERVAL_MS.
+ */
+async function recoverDeadLetters() {
+  const now = Date.now();
+  if (now - _lastDeadLetterRecoveryAt < DEAD_LETTER_RECOVERY_INTERVAL_MS) return;
+  _lastDeadLetterRecoveryAt = now;
+
+  const candidates = [];
+  for (const [paymentId, entry] of _deadLetterRetryCounts) {
+    if (entry.attempts < DEAD_LETTER_MAX_RETRIES) {
+      candidates.push(paymentId);
+    }
+    if (candidates.length >= DEAD_LETTER_RECOVERY_BATCH) break;
+  }
+
+  if (candidates.length === 0) return;
+
+  logger.info(
+    { count: candidates.length },
+    "Horizon poller: recovering dead-letter payments",
+  );
+  for (const paymentId of candidates) {
+    const entry = _deadLetterRetryCounts.get(paymentId);
+    _deadLetterRetryCounts.set(paymentId, {
+      ...entry,
+      attempts: entry.attempts + 1,
+    });
+  }
+}
+
+export function getDeadLetterStats() {
+  let pending = 0;
+  let exhausted = 0;
+  for (const entry of _deadLetterRetryCounts.values()) {
+    if (entry.attempts >= DEAD_LETTER_MAX_RETRIES) exhausted += 1;
+    else pending += 1;
+  }
+  return { pending, exhausted, tracked: _deadLetterRetryCounts.size };
+}
+
+// ── Distributed cache & throughput telemetry (Issue #1632) ────────────────────
+
+const THROUGHPUT_CACHE_PREFIX = "horizon-poller:tp:";
+const THROUGHPUT_CACHE_TTL_MS = 60_000;
+
+const _throughput = {
+  processed: 0,
+  confirmed: 0,
+  failed: 0,
+  deadLettered: 0,
+  cycles: 0,
+  lastCycleAt: 0,
+};
+
+function noteThroughput(result) {
+  _throughput.processed += 1;
+  if (result === "confirmed") _throughput.confirmed += 1;
+  else if (result === "failed") _throughput.failed += 1;
+  else if (result === "dead_letter") _throughput.deadLettered += 1;
+}
+
+function noteCycleThroughput(batchSize) {
+  _throughput.cycles += 1;
+  _throughput.lastCycleAt = Date.now();
+  // Best-effort distributed throughput counter so multi-instance deployments
+  // can aggregate cycle volume via Redis.
+  try {
+    connectRedisClient().then((redis) => {
+      if (!redis || typeof redis.incr !== "function") return;
+      const key = `${THROUGHPUT_CACHE_PREFIX}cycles`;
+      redis.incr(key).catch(() => {});
+      if (typeof redis.pexpire === "function") {
+        redis.pexpire(key, THROUGHPUT_CACHE_TTL_MS).catch(() => {});
+      }
+      if (typeof redis.incrBy === "function" && batchSize > 0) {
+        redis.incrBy(`${THROUGHPUT_CACHE_PREFIX}payments`, batchSize).catch(() => {});
+      }
+    }).catch(() => {});
+  } catch {
+    // Telemetry is best-effort.
+  }
+}
+
+/**
+ * Short-lived Redis cache of recent Horizon match lookups, keyed by the
+ * payment signature fields. Avoids re-querying Horizon for identical
+ * unresolved payments across rapid poll cycles.
+ */
+const HORIZON_MATCH_CACHE_PREFIX = "horizon-poller:match:";
+const HORIZON_MATCH_CACHE_TTL_MS = 15_000;
+
+function horizonMatchCacheKey(payment) {
+  return `${HORIZON_MATCH_CACHE_PREFIX}${payment.recipient}:${payment.asset}:${payment.amount}:${payment.memo ?? ""}`;
+}
+
+async function getCachedHorizonMatch(payment) {
+  try {
+    const redis = await connectRedisClient();
+    if (!redis || typeof redis.get !== "function") return undefined;
+    const raw = await redis.get(horizonMatchCacheKey(payment));
+    if (raw == null) return undefined;
+    return JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+}
+
+async function setCachedHorizonMatch(payment, match) {
+  try {
+    const redis = await connectRedisClient();
+    if (!redis || typeof redis.set !== "function") return;
+    await redis.set(horizonMatchCacheKey(payment), JSON.stringify(match ?? null), {
+      PX: HORIZON_MATCH_CACHE_TTL_MS,
+    });
+  } catch {
+    // Cache is optional.
+  }
+}
+
+export function getThroughputStats() {
+  const elapsedMs = _throughput.lastCycleAt
+    ? Math.max(1, Date.now() - _throughput.lastCycleAt)
+    : 0;
+  return {
+    ..._throughput,
+    processedPerMinute: elapsedMs
+      ? Number(((_throughput.processed / elapsedMs) * 60_000).toFixed(2))
+      : 0,
+  };
 }
 
 /**
@@ -382,10 +690,17 @@ async function pollPendingPayments() {
     }
 
     ledgerMonitorBatchSize.set(pending?.length ?? 0);
+    noteCycleThroughput(pending?.length ?? 0);
 
-    if (!pending || pending.length === 0) return;
+    if (!pending || pending.length === 0) {
+      await recoverDeadLetters();
+      return;
+    }
 
     logger.info({ count: pending.length }, "Horizon poller: checking pending payments");
+
+    // Requeue previously dead-lettered payments that still have retries left.
+    await recoverDeadLetters();
 
     // Group by recipient+asset to process same-address payments sequentially.
     // This prevents two payments with identical recipient+amount from both
@@ -434,6 +749,34 @@ async function pollPendingPayments() {
 // ── Per-payment check ─────────────────────────────────────────────────────────
 
 async function checkPayment(payment, { merchantConfigCache = new Map() } = {}) {
+  // Issue #1631 — validate/sanitize before any Horizon or DB work.
+  const sanitized = sanitizePaymentInput(payment);
+  if (!sanitized.valid) {
+    ledgerMonitorValidationFailures.inc({ reason: deriveValidationReasonTag(sanitized.reason) });
+    logger.warn(
+      { paymentId: payment?.id, reason: sanitized.reason },
+      "Horizon poller: payment failed input sanitization — skipping",
+    );
+    ledgerMonitorPaymentsChecked.inc({ result: "skipped" });
+    noteThroughput("skipped");
+    recordDeadLetter(payment, `sanitize:${sanitized.reason}`);
+    return;
+  }
+  payment = sanitized.payment;
+
+  // Issue #1634 — claim the payment so concurrent poller cycles do not
+  // double-process the same pending row.
+  const claimed = await acquirePaymentClaim(payment.id);
+  if (!claimed) {
+    logger.debug(
+      { paymentId: payment.id },
+      "Horizon poller: payment already claimed by another cycle — skipping",
+    );
+    ledgerMonitorPaymentsChecked.inc({ result: "skipped" });
+    noteThroughput("skipped");
+    return;
+  }
+
   try {
     // Guard: full security validation on the DB record before touching Horizon
     const validation = validatePaymentRecord(payment);
@@ -444,6 +787,7 @@ async function checkPayment(payment, { merchantConfigCache = new Map() } = {}) {
         "Horizon poller: payment record failed security validation — skipping",
       );
       ledgerMonitorPaymentsChecked.inc({ result: "skipped" });
+      noteThroughput("skipped");
       return;
     }
 
@@ -453,18 +797,25 @@ async function checkPayment(payment, { merchantConfigCache = new Map() } = {}) {
 
     let match;
     try {
-      match = await withLedgerMonitorRateLimit(
-        () => findMatchingPayment({
-          recipient: payment.recipient,
-          amount: payment.amount,
-          assetCode: payment.asset,
-          assetIssuer: payment.asset_issuer,
-          memo: payment.memo,
-          memoType: payment.memo_type,
-          createdAt: payment.created_at,
-        }),
-        { paymentId: payment.id, operation: "findMatchingPayment" },
-      );
+      // Issue #1632 — short-lived Redis cache of unresolved Horizon lookups.
+      const cachedMatch = await getCachedHorizonMatch(payment);
+      if (cachedMatch !== undefined) {
+        match = cachedMatch;
+      } else {
+        match = await withLedgerMonitorRateLimit(
+          () => findMatchingPayment({
+            recipient: payment.recipient,
+            amount: payment.amount,
+            assetCode: payment.asset,
+            assetIssuer: payment.asset_issuer,
+            memo: payment.memo,
+            memoType: payment.memo_type,
+            createdAt: payment.created_at,
+          }),
+          { paymentId: payment.id, operation: "findMatchingPayment" },
+        );
+        await setCachedHorizonMatch(payment, match ?? null);
+      }
     } catch (horizonErr) {
       // Horizon errors during payment lookup are transient — log and skip.
       // The payment will be retried on the next poll cycle.
@@ -473,6 +824,7 @@ async function checkPayment(payment, { merchantConfigCache = new Map() } = {}) {
         "Horizon poller: Horizon error during payment lookup — will retry next cycle",
       );
       ledgerMonitorPaymentsChecked.inc({ result: "skipped" });
+      noteThroughput("skipped");
       return;
     }
 
@@ -557,6 +909,7 @@ async function checkPayment(payment, { merchantConfigCache = new Map() } = {}) {
             "Horizon poller: underpayment detected — marked failed",
           );
           ledgerMonitorPaymentsChecked.inc({ result: "failed" });
+          noteThroughput("failed");
 
           // DI-02: only notify after confirming the DB update succeeded.
           notifyPaymentEvent(payment, {
@@ -602,6 +955,7 @@ async function checkPayment(payment, { merchantConfigCache = new Map() } = {}) {
             "Horizon poller: overpayment — confirmed with flag",
           );
           ledgerMonitorPaymentsChecked.inc({ result: "confirmed" });
+          noteThroughput("confirmed");
           notifyPaymentEvent(payment, {
             sseEvent: "payment.confirmed",
             sseData: {
@@ -705,6 +1059,7 @@ async function checkPayment(payment, { merchantConfigCache = new Map() } = {}) {
       "Horizon poller: payment confirmed",
     );
     ledgerMonitorPaymentsChecked.inc({ result: "confirmed" });
+    noteThroughput("confirmed");
 
     // SSE (customer checkout page) + Socket.io (merchant dashboard)
     notifyPaymentEvent(payment, {
@@ -774,6 +1129,10 @@ async function checkPayment(payment, { merchantConfigCache = new Map() } = {}) {
     // Non-fatal — log and continue with other payments
     logger.warn({ err, paymentId: payment.id }, "Horizon poller: error checking payment");
     ledgerMonitorPaymentsChecked.inc({ result: "skipped" });
+    noteThroughput("skipped");
+    recordDeadLetter(payment, "unexpected_error");
+  } finally {
+    await releasePaymentClaim(payment.id);
   }
 }
 

@@ -159,10 +159,13 @@ function applyMetadataFilters(query, rawQuery) {
 
 function createPaymentsRouter({
   verifyPaymentRateLimit = defaultVerifyPaymentRateLimit,
+  pathPaymentQuoteRateLimit,
   redisClient,
 } = {}) {
   const router = express.Router();
   const createPaymentRateLimit = createCreatePaymentRateLimit({ redisClient });
+  const quoteRateLimit =
+    pathPaymentQuoteRateLimit ?? createPathPaymentQuoteRateLimit({ redisClient });
   const pathPaymentQuoteRateLimit = createPathPaymentQuoteRateLimit({
     redisClient,
     autoRecovery: true,
@@ -1217,7 +1220,7 @@ function createPaymentsRouter({
     // payment amount/asset/recipient by id, and generate live Horizon quotes
     // against it for free (issue #1309).
     requireApiKeyAuth(),
-    pathPaymentQuoteRateLimit,
+    quoteRateLimit,
     validateUuidParam(),
     validateRequest({ query: pathPaymentQuoteQuerySchema }),
     async (req, res, next) => {

@@ -15,6 +15,7 @@ import {
   startTransactionSignerTimers,
   stopTransactionSignerTimers,
 } from "./lib/transaction-signer.js";
+import { initSep10NonceStore } from "./lib/sep10-auth.js";
 
 initSentry();
 validateEnvironmentVariables();
@@ -27,6 +28,7 @@ async function startServer() {
   try {
     redisClient = await connectRedisClient();
     if (redisClient?.isOpen) {
+      initSep10NonceStore(redisClient);
       logger.info("redis connected");
     } else {
       logger.warn("redis unavailable, continuing with in-memory fallbacks");

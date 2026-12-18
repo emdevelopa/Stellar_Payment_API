@@ -241,6 +241,28 @@ export const rateLimitRequestsTotal = new client.Counter({
   labelNames: ["endpoint", "type"],
 });
 
+export const pathPaymentQuoteRateLimitDecisionsTotal = new client.Counter({
+  name: "path_payment_quote_rate_limit_decisions_total",
+  help: "Total path payment quote rate-limit decisions by outcome and identity type",
+  labelNames: ["outcome", "identity_type"],
+});
+
+export const pathPaymentQuoteRateLimitStoreDurationSeconds = new client.Histogram({
+  name: "path_payment_quote_rate_limit_store_duration_seconds",
+  help: "Duration of path payment quote rate-limit Redis store operations in seconds",
+  labelNames: ["operation", "status"],
+  buckets: [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1],
+});
+
+export const pathPaymentQuoteRateLimitThroughputRps = new client.Gauge({
+  name: "path_payment_quote_rate_limit_throughput_rps",
+  help: "Observed path payment quote rate-limit decisions per second",
+});
+
+export const pathPaymentQuoteRateLimitCacheOperationsTotal = new client.Counter({
+  name: "path_payment_quote_rate_limit_cache_operations_total",
+  help: "Total path payment quote rate-limit cache operations by action and result",
+  labelNames: ["action", "result"],
 export const rateLimitStoreOperationsTotal = new client.Counter({
   name: "rate_limit_store_operations_total",
   help: "Total rate-limit store operations by limiter, operation and result",
@@ -1083,6 +1105,10 @@ register.registerMetric(ledgerMonitorSignatureVerifications);
 register.registerMetric(ledgerMonitorHorizonOperations);
 register.registerMetric(rateLimitExceededTotal);
 register.registerMetric(rateLimitRequestsTotal);
+register.registerMetric(pathPaymentQuoteRateLimitDecisionsTotal);
+register.registerMetric(pathPaymentQuoteRateLimitStoreDurationSeconds);
+register.registerMetric(pathPaymentQuoteRateLimitThroughputRps);
+register.registerMetric(pathPaymentQuoteRateLimitCacheOperationsTotal);
 register.registerMetric(rateLimitStoreOperationsTotal);
 register.registerMetric(rateLimitStoreDurationSeconds);
 register.registerMetric(rateLimitDecisionTotal);

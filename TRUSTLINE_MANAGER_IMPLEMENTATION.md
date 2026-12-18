@@ -269,6 +269,32 @@ GET /api/trustlines/stats?timeframe=24%20hours
 X-API-Key: your-api-key
 ```
 
+## Task #1702: Concurrency control and atomic verification audit
+
+The verification endpoint uses `verifyAndRecordTrustline()` so concurrent requests
+for the same merchant and transaction are serialized in-process, while concurrent
+API instances share one verification per transaction and operation. Audit writes
+use a dedicated pooled PostgreSQL client and a transaction-scoped advisory lock;
+read-before-insert and insert commit or roll back together. The advisory lock has
+a two-second transaction-local wait limit, and serialization/deadlock errors retry
+the entire database-only transaction with bounded jitter. Horizon verification is
+outside that database retry boundary.
+
+The audit row is unique in application behavior by merchant, normalized
+transaction hash, and operation type. Failed or malformed transactions can lack
+an asset code, so migration `20261217000001_allow_null_trustline_audit_asset_code`
+allows a null `asset_code` to preserve those security outcomes. If that migration
+is rolled back, such rows are retained with the explicit `UNKNOWN` asset code.
+Audit persistence failures are logged and returned as `audit.recorded: false`;
+they do not mask the verification result. The verify response includes an `audit`
+object with `recorded`, `deduplicated`, row ID, and creation time when available.
+
+Concurrency metrics are exported through the existing Prometheus registry:
+`trustline_lock_acquisitions_total`, `trustline_lock_wait_seconds`,
+`trustline_locks_held`, `trustline_single_flight_joins_total`, and
+`trustline_transactions_total`. The transaction metric distinguishes commits,
+rollbacks, retries, and client-acquisition failures.
+
 ## Integration and Usage
 
 ### Initialization

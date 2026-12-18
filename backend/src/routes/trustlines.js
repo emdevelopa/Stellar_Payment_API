@@ -123,36 +123,28 @@ router.post('/verify/:txHash',
       const { txHash } = req.params;
       const { expectedOperation = 'changeTrust', skipCache = false } = req.body;
 
-      // Verify trustline transaction with enhanced security
-      const verification = await trustlineManager.verifyTrustlineTransaction(txHash, {
-        expectedOperation,
-        skipCache
-      });
-
-      // Log verification for audit trail
-      if (req.merchant?.id) {
-        try {
-          await trustlineManager.queryOptimizer.logTrustlineVerification({
-            merchantId: req.merchant.id,
-            txHash,
-            verification
-          });
-        } catch (logError) {
-          console.warn('Failed to log trustline verification:', logError.message);
-          // Don't fail the request for logging errors
+      // Coordinate verification and its audit write through the concurrency-safe
+      // manager path so API retries cannot race the audit trail.
+      const { verification, audit } = await trustlineManager.verifyAndRecordTrustline(
+        req.merchant?.id ?? null,
+        txHash,
+        {
+          expectedOperation,
+          skipCache
         }
-      }
+      );
 
       res.json({
         txHash,
         verification,
+        audit,
         timestamp: new Date().toISOString(),
         merchantId: req.merchant?.id
       });
 
     } catch (error) {
       console.error('Trustline verification error:', error);
-      
+
       res.status(error.status || 500).json({
         error: 'Trustline verification failed',
         message: error.message,
@@ -198,7 +190,7 @@ router.get('/config',
 
     } catch (error) {
       console.error('Get trustline config error:', error);
-      
+
       res.status(error.status || 500).json({
         error: 'Failed to get trustline configuration',
         message: error.message,
@@ -301,7 +293,7 @@ router.get('/assets/:assetCode/payments',
 
     } catch (error) {
       console.error('Get asset payments error:', error);
-      
+
       res.status(error.status || 500).json({
         error: 'Failed to get asset payments',
         message: error.message,
@@ -373,7 +365,7 @@ router.get('/stats',
 
     } catch (error) {
       console.error('Get trustline stats error:', error);
-      
+
       res.status(error.status || 500).json({
         error: 'Failed to get trustline statistics',
         message: error.message,
@@ -486,7 +478,7 @@ router.post('/validate-asset',
               delta: assetLimits.min - amount
             });
           }
-          
+
           if (assetLimits.max !== undefined && amount > assetLimits.max) {
             validation.valid = false;
             validation.issues.push({
@@ -507,7 +499,7 @@ router.post('/validate-asset',
 
     } catch (error) {
       console.error('Asset validation error:', error);
-      
+
       res.status(error.status || 500).json({
         error: 'Asset validation failed',
         message: error.message,
@@ -579,14 +571,14 @@ router.get('/health',
         health.status = 'degraded';
       }
 
-      const statusCode = health.status === 'healthy' ? 200 : 
-                        health.status === 'degraded' ? 200 : 503;
+      const statusCode = health.status === 'healthy' ? 200 :
+        health.status === 'degraded' ? 200 : 503;
 
       res.status(statusCode).json(health);
 
     } catch (error) {
       console.error('Health check error:', error);
-      
+
       res.status(503).json({
         status: 'unhealthy',
         error: 'Health check failed',

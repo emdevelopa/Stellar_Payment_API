@@ -5,6 +5,7 @@ import trustlinesRouter, { _resetRateLimiters } from "./trustlines.js";
 
 const {
   mockVerifyTrustlineTransaction,
+  mockVerifyAndRecordTrustline,
   mockLogTrustlineVerification,
   mockGetMerchantAllowedAssets,
   mockGetMerchantTrustlineConfig,
@@ -16,6 +17,7 @@ const {
   mockIsValidStellarAccountId,
 } = vi.hoisted(() => ({
   mockVerifyTrustlineTransaction: vi.fn(),
+  mockVerifyAndRecordTrustline: vi.fn(),
   mockLogTrustlineVerification: vi.fn(),
   mockGetMerchantAllowedAssets: vi.fn(),
   mockGetMerchantTrustlineConfig: vi.fn(),
@@ -33,6 +35,7 @@ const {
 vi.mock("../lib/trustline-manager.js", () => ({
   trustlineManager: {
     verifyTrustlineTransaction: mockVerifyTrustlineTransaction,
+    verifyAndRecordTrustline: mockVerifyAndRecordTrustline,
     getMerchantTrustlineConfig: mockGetMerchantTrustlineConfig,
     queryOptimizer: {
       logTrustlineVerification: mockLogTrustlineVerification,
@@ -96,27 +99,26 @@ describe("Trustline routes", () => {
   });
 
   it("verifies trustline transactions and forwards skipCache to the manager", async () => {
-    mockVerifyTrustlineTransaction.mockResolvedValue({
-      valid: true,
-      reason: "ok",
-      trustlineSpecific: true,
+    mockVerifyAndRecordTrustline.mockResolvedValue({
+      verification: {
+        valid: true,
+        reason: "ok",
+        trustlineSpecific: true,
+      },
+      audit: { recorded: true, deduplicated: false, id: "audit-1" },
     });
-    mockLogTrustlineVerification.mockResolvedValue({ rows: [] });
 
     const response = await request(createApp())
       .post(`/trustlines/verify/${"a".repeat(64)}`)
       .send({ expectedOperation: "changeTrust", skipCache: true });
 
     expect(response.status).toBe(200);
-    expect(mockVerifyTrustlineTransaction).toHaveBeenCalledWith("a".repeat(64), {
-      expectedOperation: "changeTrust",
-      skipCache: true,
-    });
-    expect(mockLogTrustlineVerification).toHaveBeenCalledWith({
-      merchantId: "merchant_123",
-      txHash: "a".repeat(64),
-      verification: expect.objectContaining({ valid: true }),
-    });
+    expect(mockVerifyAndRecordTrustline).toHaveBeenCalledWith(
+      "merchant_123",
+      "a".repeat(64),
+      { expectedOperation: "changeTrust", skipCache: true },
+    );
+    expect(response.body.audit).toMatchObject({ recorded: true, deduplicated: false });
   });
 
   it("exposes the trustline health endpoint", async () => {

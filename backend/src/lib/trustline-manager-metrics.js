@@ -13,6 +13,8 @@ import client from "prom-client";
  *   - Circuit breaker state and failure counts per context
  *   - Error recovery outcomes (success / failure) per context
  *   - Dead-letter queue depth and entries by error type
+ *   - Concurrency control: keyed lock acquisitions / wait time / held locks,
+ *     single-flight joins, and atomic transaction outcomes (issue #1702)
  *
  * The metrics are kept in their own registry so they can be unit-tested in
  * isolation; the /metrics endpoint merges this registry with the main one.
@@ -96,6 +98,45 @@ export const trustlineDeadLetterQueueEntriesTotal = new client.Counter({
   labelNames: ["error_type"],
 });
 
+/**
+ * Keyed lock acquisitions (issue #1702).
+ * outcome: acquired | timeout | queue_full
+ */
+export const trustlineLockAcquisitionsTotal = new client.Counter({
+  name: "trustline_lock_acquisitions_total",
+  help: "Total number of trustline keyed lock acquisition attempts, by outcome",
+  labelNames: ["outcome"],
+});
+
+/** Time spent waiting for a trustline keyed lock (issue #1702). */
+export const trustlineLockWaitDuration = new client.Histogram({
+  name: "trustline_lock_wait_seconds",
+  help: "Time spent waiting to acquire a trustline keyed lock in seconds",
+  buckets: [0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10],
+});
+
+/** Number of trustline keyed locks currently held in this process (issue #1702). */
+export const trustlineLocksHeld = new client.Gauge({
+  name: "trustline_locks_held",
+  help: "Number of trustline keyed locks currently held in this process",
+});
+
+/** Callers that joined an in-flight verification instead of starting one (issue #1702). */
+export const trustlineSingleFlightJoinsTotal = new client.Counter({
+  name: "trustline_single_flight_joins_total",
+  help: "Total number of trustline verifications that joined an in-flight request",
+});
+
+/**
+ * Atomic trustline transaction outcomes (issue #1702).
+ * outcome: committed | rolled_back | retried | failed
+ */
+export const trustlineTransactionsTotal = new client.Counter({
+  name: "trustline_transactions_total",
+  help: "Total number of trustline database transactions, by outcome",
+  labelNames: ["outcome"],
+});
+
 register.registerMetric(trustlineSignatureVerificationsTotal);
 register.registerMetric(trustlineSignatureVerificationDuration);
 register.registerMetric(trustlineSignatureVerificationCacheHits);
@@ -105,6 +146,11 @@ register.registerMetric(trustlineCircuitBreakerFailures);
 register.registerMetric(trustlineErrorRecoveryTotal);
 register.registerMetric(trustlineDeadLetterQueueDepth);
 register.registerMetric(trustlineDeadLetterQueueEntriesTotal);
+register.registerMetric(trustlineLockAcquisitionsTotal);
+register.registerMetric(trustlineLockWaitDuration);
+register.registerMetric(trustlineLocksHeld);
+register.registerMetric(trustlineSingleFlightJoinsTotal);
+register.registerMetric(trustlineTransactionsTotal);
 
 /**
  * Record one trustline signature verification attempt.
@@ -169,6 +215,39 @@ export function setTrustlineDeadLetterQueueDepth(depth) {
   trustlineDeadLetterQueueDepth.set(depth);
 }
 
+/**
+ * Record a keyed lock acquisition attempt (issue #1702).
+ * @param {"acquired"|"timeout"|"queue_full"} outcome
+ * @param {number} [waitSeconds]
+ */
+export function recordTrustlineLockAcquisition(outcome, waitSeconds) {
+  trustlineLockAcquisitionsTotal.inc({ outcome });
+  if (typeof waitSeconds === "number" && Number.isFinite(waitSeconds)) {
+    trustlineLockWaitDuration.observe(waitSeconds);
+  }
+}
+
+/**
+ * Publish the number of keyed locks currently held (issue #1702).
+ * @param {number} count
+ */
+export function setTrustlineLocksHeld(count) {
+  trustlineLocksHeld.set(count);
+}
+
+/** Record a caller joining an in-flight verification (issue #1702). */
+export function recordTrustlineSingleFlightJoin() {
+  trustlineSingleFlightJoinsTotal.inc();
+}
+
+/**
+ * Record an atomic transaction outcome (issue #1702).
+ * @param {"committed"|"rolled_back"|"retried"|"failed"} outcome
+ */
+export function recordTrustlineTransaction(outcome) {
+  trustlineTransactionsTotal.inc({ outcome });
+}
+
 /** Reset all granular series — test use only. */
 export function resetTrustlineManagerMetrics() {
   trustlineSignatureVerificationsTotal.reset();
@@ -180,6 +259,11 @@ export function resetTrustlineManagerMetrics() {
   trustlineErrorRecoveryTotal.reset();
   trustlineDeadLetterQueueDepth.reset();
   trustlineDeadLetterQueueEntriesTotal.reset();
+  trustlineLockAcquisitionsTotal.reset();
+  trustlineLockWaitDuration.reset();
+  trustlineLocksHeld.reset();
+  trustlineSingleFlightJoinsTotal.reset();
+  trustlineTransactionsTotal.reset();
 }
 
 export { register as trustlineManagerRegister };

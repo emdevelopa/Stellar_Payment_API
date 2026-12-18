@@ -4,6 +4,7 @@ import { createApp } from "./app.js";
 import { connectRedisClient, closeRedisClient } from "./lib/redis.js";
 import { closePool, pool, startPoolMonitoring } from "./lib/db.js";
 import { validateEnvironmentVariables } from "./lib/env-validation.js";
+import { stopPathPaymentQuoteRateLimitRecovery } from "./lib/path-payment-quote-rate-limit.js";
 import { logger } from "./lib/logger.js";
 import { isHorizonReachable } from "./lib/stellar.js";
 import cron from "node-cron";
@@ -125,6 +126,7 @@ async function startServer() {
     logger.info({ signal }, "shutdown signal received");
     if (stopPoolMonitoring) stopPoolMonitoring();
     stopHorizonPoller();
+    stopPathPaymentQuoteRateLimitRecovery();
     maintenanceJob.stop();
     if (logRetentionJob) logRetentionJob.stop();
     // Release all Transaction Signer in-memory state and stop prune timers so

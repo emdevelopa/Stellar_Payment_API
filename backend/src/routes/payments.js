@@ -166,6 +166,10 @@ function createPaymentsRouter({
   const createPaymentRateLimit = createCreatePaymentRateLimit({ redisClient });
   const quoteRateLimit =
     pathPaymentQuoteRateLimit ?? createPathPaymentQuoteRateLimit({ redisClient });
+  const pathPaymentQuoteRateLimit = createPathPaymentQuoteRateLimit({
+    redisClient,
+    autoRecovery: true,
+  });
 
   /**
    * @swagger

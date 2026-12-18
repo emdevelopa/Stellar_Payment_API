@@ -1,11 +1,19 @@
 import { createHash } from "node:crypto";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   PATH_PAYMENT_QUOTE_RATE_LIMIT_ERROR,
+  PATH_PAYMENT_QUOTE_RATE_LIMIT_REDIS_PREFIX,
   createPathPaymentQuoteRateLimit,
   getPathPaymentQuoteRateLimitConfig,
+  getPathPaymentQuoteRateLimitDlqStats,
   getPathPaymentQuoteRateLimitKey,
+  getPathPaymentQuoteRateLimitTelemetry,
+  getPathPaymentQuoteRecoveryConfig,
   getRetryAfterSeconds,
+  recoverPathPaymentQuoteDlq,
+  resetPathPaymentQuoteRateLimitForTests,
+  startPathPaymentQuoteRateLimitRecovery,
+  stopPathPaymentQuoteRateLimitRecovery,
 } from "./path-payment-quote-rate-limit.js";
 
 function createRequest({
@@ -171,5 +179,133 @@ describe("createPathPaymentQuoteRateLimit", () => {
     });
 
     vi.useRealTimers();
+  });
+});
+
+describe("path-payment quote concurrency and recovery", () => {
+  const recoveryEnv = {
+    PATH_PAYMENT_QUOTE_RATE_LIMIT_DLQ_MAX_ATTEMPTS: "2",
+    PATH_PAYMENT_QUOTE_RATE_LIMIT_DLQ_BASE_DELAY_MS: "1",
+    PATH_PAYMENT_QUOTE_RATE_LIMIT_DLQ_MAX_DELAY_MS: "2",
+  };
+
+  function createFailingStore(error) {
+    let hits = 0;
+    return {
+      init: vi.fn(),
+      get: vi.fn(async () => ({ totalHits: hits })),
+      increment: vi.fn(async () => {
+        if (error) throw error;
+        hits += 1;
+        return { totalHits: hits, resetTime: new Date() };
+      }),
+      decrement: vi.fn(async () => {}),
+      resetKey: vi.fn(async () => {}),
+      resetAll: vi.fn(async () => {}),
+    };
+  }
+
+  beforeEach(() => resetPathPaymentQuoteRateLimitForTests(recoveryEnv));
+  afterEach(() => resetPathPaymentQuoteRateLimitForTests(recoveryEnv));
+
+  it("reads recovery settings from the environment", () => {
+    expect(getPathPaymentQuoteRecoveryConfig({
+      PATH_PAYMENT_QUOTE_RATE_LIMIT_DLQ_MAX_CAPACITY: "25",
+      PATH_PAYMENT_QUOTE_RATE_LIMIT_DLQ_MAX_ATTEMPTS: "3",
+      PATH_PAYMENT_QUOTE_RATE_LIMIT_DLQ_RECOVERY_INTERVAL_MS: "250",
+    })).toMatchObject({ maxCapacity: 25, maxAttempts: 3, recoveryIntervalMs: 250 });
+  });
+
+  it("uses a namespaced Redis store for atomic cross-pod increments", () => {
+    const StoreClass = vi.fn(function (options) { return options; });
+    const limiterFactory = vi.fn((config) => config);
+    const config = createPathPaymentQuoteRateLimit({
+      redisClient: { isOpen: true, sendCommand: vi.fn() },
+      StoreClass,
+      limiterFactory,
+    });
+
+    expect(StoreClass).toHaveBeenCalledWith({
+      sendCommand: expect.any(Function),
+      prefix: PATH_PAYMENT_QUOTE_RATE_LIMIT_REDIS_PREFIX,
+    });
+    expect(config.passOnStoreError).toBe(true);
+  });
+
+  it("serialises concurrent increments for one limiter key", async () => {
+    let active = 0;
+    let maxActive = 0;
+    let hits = 0;
+    const store = {
+      init: vi.fn(),
+      get: vi.fn(async () => ({ totalHits: hits })),
+      async increment() {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        hits += 1;
+        active -= 1;
+        return { totalHits: hits, resetTime: new Date() };
+      },
+      decrement: vi.fn(async () => {}),
+      resetKey: vi.fn(async () => {}),
+      resetAll: vi.fn(async () => {}),
+    };
+    const config = createPathPaymentQuoteRateLimit({
+      store,
+      env: recoveryEnv,
+      limiterFactory: (options) => options,
+    });
+
+    const results = await Promise.all([
+      config.store.increment("pay-1:api:hash"),
+      config.store.increment("pay-1:api:hash"),
+    ]);
+
+    expect(results.map(({ totalHits }) => totalHits)).toEqual([1, 2]);
+    expect(maxActive).toBe(1);
+  });
+
+  it("dead-letters a failed increment and replays it on recovery", async () => {
+    const failingStore = createFailingStore(new Error("redis timeout"));
+    const config = createPathPaymentQuoteRateLimit({
+      store: failingStore,
+      env: recoveryEnv,
+      limiterFactory: (options) => options,
+    });
+
+    await expect(config.store.increment("pay-2:merchant:m1")).rejects.toThrow("redis timeout");
+    const queued = getPathPaymentQuoteRateLimitDlqStats();
+    expect(queued.pending).toBe(1);
+    expect(queued.entries[0].key).toBe("pay-2:merchant:m1");
+    expect(queued.entries[0].payload).toBeUndefined();
+
+    failingStore.increment.mockResolvedValueOnce({ totalHits: 1, resetTime: new Date() });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const result = await recoverPathPaymentQuoteDlq();
+    expect(result.recovered).toBe(1);
+    expect(getPathPaymentQuoteRateLimitDlqStats().total).toBe(0);
+  });
+
+  it("isolates poison-pill increments after the configured attempts", async () => {
+    const store = createFailingStore(Object.assign(new Error("permanent"), { retryable: false }));
+    const config = createPathPaymentQuoteRateLimit({
+      store,
+      env: recoveryEnv,
+      limiterFactory: (options) => options,
+    });
+
+    await expect(config.store.increment("pay-3:ip:10.0.0.1")).rejects.toThrow("permanent");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const result = await recoverPathPaymentQuoteDlq();
+    expect(result.exhausted).toBe(1);
+    expect(getPathPaymentQuoteRateLimitDlqStats()).toMatchObject({ total: 1, exhausted: 1 });
+    expect(getPathPaymentQuoteRateLimitTelemetry().sampledDecisions).toBe(0);
+  });
+
+  it("starts and stops an unref'd automatic recovery timer", () => {
+    const timer = startPathPaymentQuoteRateLimitRecovery(recoveryEnv);
+    expect(timer).toBeTruthy();
+    stopPathPaymentQuoteRateLimitRecovery();
   });
 });

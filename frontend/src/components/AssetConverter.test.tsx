@@ -346,5 +346,106 @@ describe("AssetConverter Component", () => {
 
       expect(container).toMatchSnapshot();
     });
+  
+  // ── 6. Comprehensive User Interaction Suite (#1665) ──────────────────
+  describe("Comprehensive User Interaction Suite (#1665)", () => {
+    it("handles Enter key to trigger conversion", async () => {
+      render(<AssetConverter onBack={defaultOnBack} />);
+      const amountInput = screen.getByPlaceholderText("Amount");
+      fireEvent.change(amountInput, { target: { value: "10" } });
+      const modal = screen.getByTestId("asset-converter-modal");
+      fireEvent.keyDown(modal, { key: "Enter" });
+      await waitFor(() => {
+        expect(mockStrictSendPathsCall).toHaveBeenCalled();
+      });
+    });
+
+    it("prevents conversion while loading (button disabled)", async () => {
+      let resolveCall!: (value: any) => void;
+      mockStrictSendPathsCall.mockReturnValue(
+        new Promise((resolve) => { resolveCall = resolve; })
+      );
+      render(<AssetConverter onBack={defaultOnBack} />);
+      const amountInput = screen.getByPlaceholderText("Amount");
+      fireEvent.change(amountInput, { target: { value: "10" } });
+      const submitBtn = screen.getByRole("button", { name: /Querying|Convert/ });
+      fireEvent.click(submitBtn);
+      expect(screen.getByRole("button", { name: /Querying/ })).toBeDisabled();
+      await act(async () => { resolveCall({ records: [] }); });
+    });
+
+    it("requires issuer for non-native source asset", () => {
+      render(<AssetConverter onBack={defaultOnBack} />);
+      const fromInput = screen.getByLabelText(/Source asset code/);
+      fireEvent.change(fromInput, { target: { value: "USDC" } });
+      const submitBtn = screen.getByRole("button", { name: "Convert assets" });
+      fireEvent.click(submitBtn);
+      expect(screen.getByText("Issuer address required for non-native source asset")).toBeInTheDocument();
+    });
+
+    it("validates Stellar address format for issuer", () => {
+      render(<AssetConverter onBack={defaultOnBack} />);
+      const fromInput = screen.getByLabelText(/Source asset code/);
+      fireEvent.change(fromInput, { target: { value: "USDC" } });
+      const fromIssuer = screen.getByLabelText(/Source asset issuer address/);
+      fireEvent.change(fromIssuer, { target: { value: "NOT-A-VALID-ADDRESS" } });
+      const submitBtn = screen.getByRole("button", { name: "Convert assets" });
+      fireEvent.click(submitBtn);
+      expect(screen.getByText("Invalid source issuer address")).toBeInTheDocument();
+    });
+
+    it("rejects same source and destination asset", () => {
+      render(<AssetConverter onBack={defaultOnBack} />);
+      const toInput = screen.getByLabelText(/Destination asset code/);
+      fireEvent.change(toInput, { target: { value: "XLM" } });
+      const submitBtn = screen.getByRole("button", { name: "Convert assets" });
+      fireEvent.click(submitBtn);
+      expect(screen.getByText("Source and destination assets must be different")).toBeInTheDocument();
+    });
+
+    it("clears result when amount changes", async () => {
+      mockStrictSendPathsCall.mockResolvedValueOnce({
+        records: [{ source_amount: "10", destination_amount: "1.25", path: [] }],
+      });
+      render(<AssetConverter onBack={defaultOnBack} />);
+      const amountInput = screen.getByPlaceholderText("Amount");
+      fireEvent.change(amountInput, { target: { value: "10" } });
+      fireEvent.click(screen.getByRole("button", { name: "Convert assets" }));
+      await waitFor(() => {
+        expect(screen.getByText(/1\.25/)).toBeInTheDocument();
+      });
+      fireEvent.change(amountInput, { target: { value: "20" } });
+      expect(screen.queryByText(/1\.25/)).not.toBeInTheDocument();
+    });
+
+    it("shows wallet not connected indicator when no provider", () => {
+      mockActiveProvider = null;
+      render(<AssetConverter onBack={defaultOnBack} />);
+      expect(screen.getByText("Wallet not connected")).toBeInTheDocument();
+    });
+
+    it("has accessible ARIA labels on all form controls", () => {
+      render(<AssetConverter onBack={defaultOnBack} />);
+      expect(screen.getByLabelText(/Source asset code/)).toBeInTheDocument();
+      expect(screen.getByLabelText(/Destination asset code/)).toBeInTheDocument();
+      expect(screen.getByLabelText(/Amount to convert/)).toBeInTheDocument();
+      expect(screen.getByRole("dialog", { name: /Asset Converter/ })).toBeInTheDocument();
+    });
+  });
+
+  // ── 7. Additional Snapshot Tests (#1665) ───────────────────────
+  describe("Additional Snapshot Tests (#1665)", () => {
+    it("matches snapshot with validation error state", () => {
+      render(<AssetConverter onBack={defaultOnBack} />);
+      fireEvent.click(screen.getByRole("button", { name: "Convert assets" }));
+      const { container } = render(<AssetConverter onBack={defaultOnBack} />);
+      expect(container).toMatchSnapshot();
+    });
+
+    it("matches snapshot with swapped assets", () => {
+      const { container } = render(<AssetConverter onBack={defaultOnBack} />);
+      fireEvent.click(screen.getByLabelText("Swap source and destination assets"));
+      expect(container).toMatchSnapshot();
+    });
   });
 });

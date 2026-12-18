@@ -241,6 +241,43 @@ export const rateLimitRequestsTotal = new client.Counter({
   labelNames: ["endpoint", "type"],
 });
 
+export const rateLimitStoreOperationsTotal = new client.Counter({
+  name: "rate_limit_store_operations_total",
+  help: "Total rate-limit store operations by limiter, operation and result",
+  labelNames: ["limiter", "operation", "result"],
+});
+
+export const rateLimitStoreDurationSeconds = new client.Histogram({
+  name: "rate_limit_store_duration_seconds",
+  help: "Duration of rate-limit store operations in seconds",
+  labelNames: ["limiter", "operation"],
+  buckets: [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1],
+});
+
+export const rateLimitDecisionTotal = new client.Counter({
+  name: "rate_limit_decision_total",
+  help: "Total rate-limit decisions by limiter and outcome",
+  labelNames: ["limiter", "outcome"],
+});
+
+export const rateLimitThroughputRps = new client.Gauge({
+  name: "rate_limit_throughput_rps",
+  help: "Observed rate-limit decisions per second over the telemetry window",
+  labelNames: ["limiter"],
+});
+
+export const rateLimitDeadLetterDepth = new client.Gauge({
+  name: "rate_limit_dead_letter_depth",
+  help: "Current number of dead-lettered rate-limit operations",
+  labelNames: ["limiter"],
+});
+
+export const rateLimitDeadLetterOperationsTotal = new client.Counter({
+  name: "rate_limit_dead_letter_operations_total",
+  help: "Total dead-letter queue operations by limiter, action and result",
+  labelNames: ["limiter", "action", "result"],
+});
+
 /**
  * Query Cache Metrics (Issue #760)
  */
@@ -1046,6 +1083,12 @@ register.registerMetric(ledgerMonitorSignatureVerifications);
 register.registerMetric(ledgerMonitorHorizonOperations);
 register.registerMetric(rateLimitExceededTotal);
 register.registerMetric(rateLimitRequestsTotal);
+register.registerMetric(rateLimitStoreOperationsTotal);
+register.registerMetric(rateLimitStoreDurationSeconds);
+register.registerMetric(rateLimitDecisionTotal);
+register.registerMetric(rateLimitThroughputRps);
+register.registerMetric(rateLimitDeadLetterDepth);
+register.registerMetric(rateLimitDeadLetterOperationsTotal);
 register.registerMetric(queryCacheHitTotal);
 register.registerMetric(queryCacheMissTotal);
 register.registerMetric(queryCacheSize);

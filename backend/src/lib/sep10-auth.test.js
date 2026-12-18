@@ -20,8 +20,19 @@ import {
   _getNonceCacheStatsForTests,
   MAX_CHALLENGE_XDR_BYTES,
   _resetNonceCacheForTests,
+  _resetServerKeypairCacheForTests,
   verifyChallengeSignatures,
   SEP10_MAX_CHALLENGE_SIGNATURES,
+  MAX_HOME_DOMAIN_BYTES,
+  MAX_SESSION_TOKEN_BYTES,
+  sanitizeSep10String,
+  sanitizeSep10Payload,
+  validateAndSanitizeHomeDomain,
+  validateAndSanitizeStellarAccount,
+  validateSep10ChallengePayload,
+  validateSep10VerifyPayload,
+  getSep10AuthMetrics,
+  _resetSep10AuthMetricsForTests,
 } from "./sep10-auth.js";
 
 const HOME_DOMAIN = "localhost";
@@ -35,6 +46,7 @@ describe("SEP-0010 Authentication", () => {
     clientKeypair = StellarSdk.Keypair.random();
     serverKeypair = StellarSdk.Keypair.random();
     process.env.SEP10_SERVER_SIGNING_KEY = serverKeypair.secret();
+    _resetServerKeypairCacheForTests();
   });
 
   beforeEach(() => {
@@ -765,5 +777,211 @@ describe("verifyChallengeSignatures (#585)", () => {
     expect(verifyChallengeSignatures(unsignedChallenge(), server, client).code).toBe(
       "SERVER_SIGNATURE_MISSING",
     );
+  });
+});
+
+describe("SEP-0010 Input Validation & Payload Sanitization (#1689)", () => {
+  let clientKeypair;
+  let serverKeypair;
+
+  beforeAll(() => {
+    process.env.JWT_SECRET = "test-jwt-secret";
+    clientKeypair = StellarSdk.Keypair.random();
+    serverKeypair = StellarSdk.Keypair.random();
+    process.env.SEP10_SERVER_SIGNING_KEY = serverKeypair.secret();
+    _resetServerKeypairCacheForTests();
+  });
+
+  beforeEach(() => {
+    _resetNonceCacheForTests();
+    _resetSep10AuthMetricsForTests();
+  });
+
+  it("sanitizeSep10String NFC-normalizes, strips control/bidi chars, and bounds length", () => {
+    expect(sanitizeSep10String("  hello\u0000\u202Eworld  ")).toBe("helloworld");
+    expect(() => sanitizeSep10String(123)).toThrow(Sep10AuthError);
+    expect(() => sanitizeSep10String("a".repeat(20), { maxLength: 10 })).toThrow(/maximum length/);
+  });
+
+  it("sanitizeSep10Payload strips prototype-pollution keys, control chars, and enforces structural ceilings", () => {
+    const raw = JSON.parse(
+      '{"account":" GABC\\u0007 ","__proto__":{"admin":true},"nested":{"constructor":"bad","note":"hi\\u202E"}}',
+    );
+    const report = {};
+    const sanitized = sanitizeSep10Payload(raw, {}, report);
+
+    expect(Object.getPrototypeOf(sanitized)).toBe(Object.prototype);
+    expect(Object.hasOwn(sanitized, "__proto__")).toBe(false);
+    expect(Object.hasOwn(sanitized.nested, "constructor")).toBe(false);
+    expect(sanitized.account).toBe(" GABC ");
+    expect(sanitized.nested.note).toBe("hi");
+    expect(report.droppedKeys).toEqual(["__proto__", "$.nested.constructor"]);
+
+    expect(() => sanitizeSep10Payload({ n: Number.POSITIVE_INFINITY })).toThrow(/finite/);
+    expect(() => sanitizeSep10Payload({ b: BigInt(1) })).toThrow(/BigInt/);
+    expect(() => sanitizeSep10Payload({ buf: Buffer.from("x") })).toThrow(/Binary data/);
+
+    const circular = {};
+    circular.self = circular;
+    expect(() => sanitizeSep10Payload(circular)).toThrow(/Circular reference/);
+    expect(() =>
+      sanitizeSep10Payload({ a: { b: { c: "too-deep" } } }, { maxDepth: 2 }),
+    ).toThrow(/maximum depth/);
+    expect(() => sanitizeSep10Payload({ a: 1, b: 2, c: 3 }, { maxKeysPerObject: 2 })).toThrow(
+      /exceeds 2 keys/,
+    );
+    expect(() => sanitizeSep10Payload([1, 2, 3], { maxArrayLength: 2 })).toThrow(/exceeds 2 items/);
+  });
+
+  it("validates and sanitizes homeDomain including 59-byte Stellar manageData cap", () => {
+    expect(validateAndSanitizeHomeDomain("  api.example.com  ")).toEqual({
+      valid: true,
+      homeDomain: "api.example.com",
+    });
+    expect(validateAndSanitizeHomeDomain("localhost:3000")).toEqual({
+      valid: true,
+      homeDomain: "localhost:3000",
+    });
+    expect(validateAndSanitizeHomeDomain("bad/domain").valid).toBe(false);
+    expect(validateAndSanitizeHomeDomain("bad\n.example.com").valid).toBe(false);
+    expect(validateAndSanitizeHomeDomain("localhost:99999").valid).toBe(false);
+    expect(
+      validateAndSanitizeHomeDomain(`${"a".repeat(MAX_HOME_DOMAIN_BYTES - 3)}.com`).valid,
+    ).toBe(false);
+
+    const prev = process.env.HOME_DOMAIN;
+    try {
+      process.env.HOME_DOMAIN = "invalid domain with spaces";
+      expect(getHomeDomain()).toBe("localhost");
+    } finally {
+      process.env.HOME_DOMAIN = prev;
+    }
+  });
+
+  it("validates Stellar public keys and rejects non-G keys or control chars", async () => {
+    const pub = clientKeypair.publicKey();
+    expect(validateAndSanitizeStellarAccount(`  ${pub}  `)).toEqual({
+      valid: true,
+      account: pub,
+    });
+    expect(validateAndSanitizeStellarAccount(clientKeypair.secret()).valid).toBe(false);
+    expect(validateAndSanitizeStellarAccount(`${pub}\u202E`).valid).toBe(false);
+
+    const supabaseClient = { from: vi.fn() };
+    await expect(
+      lookupMerchantByStellarAddress("not-a-stellar-key", supabaseClient),
+    ).rejects.toMatchObject({ code: "INVALID_ACCOUNT", httpStatus: 400 });
+    expect(supabaseClient.from).not.toHaveBeenCalled();
+  });
+
+  it("validateChallengeXdr rejects control chars, non-mod-4 base64, and returns sanitizedXdr", () => {
+    const validXdr = generateChallenge(clientKeypair.publicKey(), HOME_DOMAIN);
+    expect(validateChallengeXdr(`  ${validXdr}  `)).toEqual({
+      valid: true,
+      sanitizedXdr: validXdr,
+    });
+    expect(validateChallengeXdr(`${validXdr}\n`).valid).toBe(false);
+    expect(validateChallengeXdr("abc").valid).toBe(false);
+    expect(validateChallengeXdr("A".repeat(8196)).valid).toBe(false);
+  });
+
+  it("strictly validates challenge and verify payload schemas", () => {
+    const pub = clientKeypair.publicKey();
+    expect(validateSep10ChallengePayload({ account: ` ${pub} ` })).toEqual({ account: pub });
+    expect(() =>
+      validateSep10ChallengePayload({ account: pub, role: "admin" }),
+    ).toThrow(/Unexpected fields/);
+    expect(() => validateSep10ChallengePayload({ account: "bad" })).toThrow(Sep10AuthError);
+
+    const xdr = generateChallenge(pub, HOME_DOMAIN);
+    expect(validateSep10VerifyPayload({ transaction: ` ${xdr} ` })).toEqual({ transaction: xdr });
+    expect(() =>
+      validateSep10VerifyPayload({ transaction: xdr, extra: true }),
+    ).toThrow(/Unexpected fields/);
+  });
+
+  it("rejects tampered nonces with control characters during challenge verification", () => {
+    const now = Math.floor(Date.now() / 1000);
+    const tx = new StellarSdk.TransactionBuilder(
+      new StellarSdk.Account(serverKeypair.publicKey(), "-1"),
+      {
+        fee: "100",
+        networkPassphrase: StellarSdk.Networks.TESTNET,
+        timebounds: { minTime: now, maxTime: now + CHALLENGE_EXPIRES_IN },
+      },
+    )
+      .addOperation(
+        StellarSdk.Operation.manageData({
+          name: `${HOME_DOMAIN} auth`,
+          value: "abc\u0000defghijklmnopqrstuvwxyz",
+          source: clientKeypair.publicKey(),
+        }),
+      )
+      .build();
+    tx.sign(serverKeypair, clientKeypair);
+
+    const res = verifyChallenge(tx.toXDR(), clientKeypair.publicKey(), HOME_DOMAIN);
+    expect(res).toMatchObject({ valid: false, code: "INVALID_NONCE" });
+  });
+
+  it("sanitizes and validates session token inputs and decoded claims", () => {
+    expect(() => generateSessionToken("m-1\r\n", "a@example.com")).toThrow(Sep10AuthError);
+    expect(() => generateSessionToken("m-1", "a@example.com\nX-Injected: 1")).toThrow(
+      Sep10AuthError,
+    );
+    expect(() => generateSessionToken({ id: "m-1" }, "a@example.com")).toThrow(Sep10AuthError);
+
+    const token = generateSessionToken("  m-1  ", "  a@example.com  ");
+    const verified = verifySessionToken(`  ${token}  `);
+    expect(verified.valid).toBe(true);
+    expect(verified.payload).toMatchObject({
+      id: "m-1",
+      merchant_id: "m-1",
+      email: "a@example.com",
+    });
+
+    expect(verifySessionToken("not-a-jwt").valid).toBe(false);
+    expect(verifySessionToken(`${token}\n`).valid).toBe(false);
+    expect(verifySessionToken("a".repeat(MAX_SESSION_TOKEN_BYTES + 1)).valid).toBe(false);
+
+    const mismatchedToken = jwt.sign(
+      { id: "m-1", merchant_id: "m-2" },
+      process.env.JWT_SECRET,
+      { algorithm: "HS256" },
+    );
+    expect(verifySessionToken(mismatchedToken).valid).toBe(false);
+  });
+
+  it("tracks SEP-10 auth, validation, sanitization, and replay metrics", () => {
+    const pub = clientKeypair.publicKey();
+    const xdr = generateChallenge(pub, HOME_DOMAIN);
+    const tx = StellarSdk.TransactionBuilder.fromXDR(xdr, StellarSdk.Networks.TESTNET);
+    tx.sign(clientKeypair);
+    const signedXdr = tx.toXDR();
+
+    expect(verifyChallenge(signedXdr, pub, HOME_DOMAIN).valid).toBe(true);
+    expect(verifyChallenge(signedXdr, pub, HOME_DOMAIN).code).toBe("NONCE_REPLAY");
+    expect(verifyChallenge("bad-xdr!", pub, HOME_DOMAIN).code).toBe("INVALID_XDR");
+
+    const token = generateSessionToken("m-1", "a@example.com");
+    expect(verifySessionToken(token).valid).toBe(true);
+    expect(verifySessionToken("bad.token").valid).toBe(false);
+
+    sanitizeSep10Payload(JSON.parse('{"__proto__":{"x":1},"ok":"val"}'));
+
+    const metrics = getSep10AuthMetrics();
+    expect(metrics.challengesGenerated).toBe(1);
+    expect(metrics.challengesVerified).toBe(1);
+    expect(metrics.nonceReplays).toBe(1);
+    expect(metrics.validationFailures).toBe(2);
+    expect(metrics.validationFailuresByCode).toMatchObject({
+      NONCE_REPLAY: 1,
+      INVALID_XDR: 1,
+    });
+    expect(metrics.payloadsSanitized).toBe(2); // 1 explicit + 1 inside verifySessionToken
+    expect(metrics.droppedPrototypeKeys).toBe(1);
+    expect(metrics.tokensIssued).toBe(1);
+    expect(metrics.tokensVerified).toBe(1);
+    expect(metrics.tokenVerificationFailures).toBe(1);
   });
 });

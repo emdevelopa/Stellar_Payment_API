@@ -8,12 +8,12 @@ import * as StellarSdk from "stellar-sdk";
 import { supabase } from "../lib/supabase.js";
 import {
   generateChallenge,
-  verifyChallenge,
+  verifyChallengeAtomic,
   generateSessionToken,
   getHomeDomain,
   getNetworkPassphrase,
   lookupMerchantByStellarAddress,
-  releaseChallengeNonce,
+  releaseChallengeNonceAtomic,
   Sep10AuthError,
   validateChallengeXdr,
 } from "../lib/sep10-auth.js";
@@ -164,6 +164,7 @@ export default function createAuthRouter({
       const ipAddress = req.ip ?? null;
       const userAgent = req.get("user-agent") ?? null;
       let claimedNonce = null;
+      let claimedOwnerToken = null;
 
       try {
         const { transaction } = req.body;
@@ -186,7 +187,11 @@ export default function createAuthRouter({
           return res.status(400).json({ error: "Invalid transaction structure" });
         }
 
-        const verification = verifyChallenge(transaction, clientAccount, getHomeDomain());
+        const verification = await verifyChallengeAtomic(
+          transaction,
+          clientAccount,
+          getHomeDomain(),
+        );
 
         if (!verification.valid) {
           await logLoginAttempt({
@@ -203,6 +208,7 @@ export default function createAuthRouter({
         }
 
         claimedNonce = verification.nonce;
+        claimedOwnerToken = verification.ownerToken ?? null;
 
         const merchant = await lookupMerchantByStellarAddress(clientAccount, supabase);
 
@@ -241,7 +247,7 @@ export default function createAuthRouter({
         // No token was issued for this challenge, so hand the nonce back and
         // let the client retry the same signed challenge (#1295).
         if (claimedNonce && !res.headersSent) {
-          releaseChallengeNonce(claimedNonce);
+          await releaseChallengeNonceAtomic(claimedNonce, claimedOwnerToken);
           logger.info({ code: err?.code }, "sep10 nonce released after failed token issuance");
         }
 

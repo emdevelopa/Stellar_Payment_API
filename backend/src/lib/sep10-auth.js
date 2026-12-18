@@ -1,6 +1,6 @@
 import jwt from "jsonwebtoken";
 import * as StellarSdk from "stellar-sdk";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { logger } from "./logger.js";
 
 const DEFAULT_HOME_DOMAIN = "localhost";
@@ -53,6 +53,9 @@ const _sep10Metrics = {
   tokenVerificationFailures: 0,
   nonceReplays: 0,
   storeErrors: 0,
+  distributedNonceClaims: 0,
+  distributedNonceReleases: 0,
+  coalescedMerchantLookups: 0,
 };
 
 function recordValidationFailure(code, context = {}) {
@@ -75,6 +78,9 @@ export function getSep10AuthMetrics() {
     tokenVerificationFailures: _sep10Metrics.tokenVerificationFailures,
     nonceReplays: _sep10Metrics.nonceReplays,
     storeErrors: _sep10Metrics.storeErrors,
+    distributedNonceClaims: _sep10Metrics.distributedNonceClaims,
+    distributedNonceReleases: _sep10Metrics.distributedNonceReleases,
+    coalescedMerchantLookups: _sep10Metrics.coalescedMerchantLookups,
   };
 }
 
@@ -90,17 +96,25 @@ export function _resetSep10AuthMetricsForTests() {
   _sep10Metrics.tokenVerificationFailures = 0;
   _sep10Metrics.nonceReplays = 0;
   _sep10Metrics.storeErrors = 0;
+  _sep10Metrics.distributedNonceClaims = 0;
+  _sep10Metrics.distributedNonceReleases = 0;
+  _sep10Metrics.coalescedMerchantLookups = 0;
 }
 
 export const NONCE_SWEEP_INTERVAL_MS = 60_000;
+export const SEP10_NONCE_REDIS_PREFIX = "sep10:nonce:";
+export const RELEASE_SEP10_NONCE_SCRIPT =
+  'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end';
 const DEFAULT_MAX_NONCE_CACHE = 10_000;
 const STORE_RETRY_DELAYS_MS = [100, 300];
 
-// nonce -> epoch ms after which the challenge can no longer verify (#1292).
+// nonce -> { expiresAtMs, ownerToken } after which the challenge can no longer verify (#1292, #1692).
 // Entries only need to outlive their challenge's maxTime; after that the
 // time-bound check rejects the challenge on its own.
 const _usedNonces = new Map();
 let _nonceCleanupTimer = null;
+let _sep10NonceStore = null;
+const _inFlightMerchantLookups = new WeakMap();
 
 function getMaxNonceCache() {
   const configured = parseInt(process.env.SEP10_NONCE_CACHE_MAX ?? "", 10);
@@ -155,8 +169,9 @@ function stopNonceCleanup() {
  */
 export function pruneExpiredNonces(nowMs = Date.now()) {
   let removed = 0;
-  for (const [nonce, expiresAtMs] of _usedNonces) {
-    if (expiresAtMs <= nowMs) {
+  for (const [nonce, entry] of _usedNonces) {
+    const expiresAtMs = typeof entry === "number" ? entry : entry?.expiresAtMs;
+    if (!Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) {
       _usedNonces.delete(nonce);
       removed += 1;
     }
@@ -196,28 +211,28 @@ function enforceNonceCacheLimit() {
 }
 
 /**
- * Atomically claim a challenge nonce (#1295).
- * The check and the insert run in the same synchronous tick, so two concurrent
- * verify requests for the same challenge can never both succeed.
+ * Atomically claim a challenge nonce and return an owner token (#1295, #1692).
+ * Only the holder of the owner token can later roll back the claim.
  * @param {string} nonce
- * @param {number} [expiresAtSec] challenge maxTime; the entry is kept until then
- * @returns {boolean} true if the nonce was claimed, false if already used.
+ * @param {number} [expiresAtSec]
+ * @returns {{ claimed: boolean, ownerToken: string | null }}
  */
-export function consumeChallengeNonce(nonce, expiresAtSec) {
+export function consumeChallengeNonceWithOwner(nonce, expiresAtSec) {
   if (
     typeof nonce !== "string" ||
     nonce.length < MIN_CHALLENGE_NONCE_LENGTH ||
     Buffer.byteLength(nonce, "utf8") > MAX_CHALLENGE_NONCE_BYTES ||
     STRICT_CONTROL_CHARS_RE.test(nonce)
   ) {
-    return false;
+    return { claimed: false, ownerToken: null };
   }
 
   const nowMs = Date.now();
   const existing = _usedNonces.get(nonce);
-  if (existing !== undefined && existing > nowMs) {
+  const existingExpiry = typeof existing === "number" ? existing : existing?.expiresAtMs;
+  if (existingExpiry !== undefined && existingExpiry > nowMs) {
     _sep10Metrics.nonceReplays += 1;
-    return false;
+    return { claimed: false, ownerToken: null };
   }
 
   enforceNonceCacheLimit();
@@ -226,19 +241,169 @@ export function consumeChallengeNonce(nonce, expiresAtSec) {
     Number.isFinite(expiresAtSec) && expiresAtSec > 0
       ? (expiresAtSec + 1) * 1000
       : nowMs + CHALLENGE_EXPIRES_IN * 1000;
-  _usedNonces.set(nonce, expiresAtMs);
+  const ownerToken = randomUUID();
+  _usedNonces.set(nonce, { expiresAtMs, ownerToken });
   startNonceCleanup();
-  return true;
+  return { claimed: true, ownerToken };
+}
+
+/**
+ * Atomically claim a challenge nonce (#1295).
+ * The check and the insert run in the same synchronous tick, so two concurrent
+ * verify requests for the same challenge can never both succeed.
+ * @param {string} nonce
+ * @param {number} [expiresAtSec] challenge maxTime; the entry is kept until then
+ * @returns {boolean} true if the nonce was claimed, false if already used.
+ */
+export function consumeChallengeNonce(nonce, expiresAtSec) {
+  return consumeChallengeNonceWithOwner(nonce, expiresAtSec).claimed;
 }
 
 /**
  * Give a claimed nonce back when no session token was issued for it, e.g. the
  * merchant store was temporarily unavailable and the client was told to retry.
+ * When `ownerToken` is supplied, the claim is only removed if the token matches
+ * the active owner, preventing a stale request from erasing a newer claim.
  */
-export function releaseChallengeNonce(nonce) {
-  if (typeof nonce !== "string" || nonce.length === 0 || STRICT_CONTROL_CHARS_RE.test(nonce)) return;
+export function releaseChallengeNonce(nonce, ownerToken = null) {
+  if (typeof nonce !== "string" || nonce.length === 0 || STRICT_CONTROL_CHARS_RE.test(nonce)) {
+    return false;
+  }
+  const existing = _usedNonces.get(nonce);
+  if (!existing) return false;
+  if (ownerToken !== null && ownerToken !== undefined) {
+    if (typeof existing === "object" && existing.ownerToken !== ownerToken) {
+      return false;
+    }
+  }
   _usedNonces.delete(nonce);
   if (_usedNonces.size === 0) stopNonceCleanup();
+  return true;
+}
+
+/**
+ * Distributed Redis-backed SEP-10 nonce store with owner-scoped atomic claims
+ * and Lua compare-and-delete rollback (#1692).
+ */
+export class DistributedSep10NonceStore {
+  constructor({ redisClient, prefix = SEP10_NONCE_REDIS_PREFIX } = {}) {
+    this.redisClient = redisClient || null;
+    this.prefix = prefix;
+  }
+
+  _key(nonce) {
+    return `${this.prefix}${createHash("sha256").update(nonce).digest("hex")}`;
+  }
+
+  isAvailable() {
+    return Boolean(
+      this.redisClient &&
+        this.redisClient.isOpen !== false &&
+        typeof this.redisClient.set === "function",
+    );
+  }
+
+  async claim(nonce, expiresAtSec, ownerToken = randomUUID()) {
+    if (!this.isAvailable()) {
+      return { claimed: true, ownerToken, distributed: false };
+    }
+    const nowMs = Date.now();
+    const expiresAtMs =
+      Number.isFinite(expiresAtSec) && expiresAtSec > 0
+        ? (expiresAtSec + 1) * 1000
+        : nowMs + CHALLENGE_EXPIRES_IN * 1000;
+    const ttlMs = Math.max(1000, Math.ceil(expiresAtMs - nowMs));
+    const key = this._key(nonce);
+
+    try {
+      const res = await this.redisClient.set(key, ownerToken, { NX: true, PX: ttlMs });
+      const claimed = res === "OK" || res === true;
+      if (claimed) _sep10Metrics.distributedNonceClaims += 1;
+      return { claimed, ownerToken: claimed ? ownerToken : null, distributed: true };
+    } catch (err) {
+      _sep10Metrics.storeErrors += 1;
+      logger.warn({ err: err?.message }, "sep10 distributed nonce claim failed; using local cache");
+      return { claimed: true, ownerToken, distributed: false, error: err };
+    }
+  }
+
+  async release(nonce, ownerToken) {
+    if (!this.isAvailable() || !ownerToken) return false;
+    const key = this._key(nonce);
+    try {
+      if (typeof this.redisClient.eval === "function") {
+        const result = await this.redisClient.eval(RELEASE_SEP10_NONCE_SCRIPT, {
+          keys: [key],
+          arguments: [ownerToken],
+        });
+        const released = Number(result) === 1;
+        if (released) _sep10Metrics.distributedNonceReleases += 1;
+        return released;
+      }
+      if (typeof this.redisClient.get !== "function" || typeof this.redisClient.del !== "function") {
+        return false;
+      }
+      const current = await this.redisClient.get(key);
+      if (current !== ownerToken) return false;
+      await this.redisClient.del(key);
+      _sep10Metrics.distributedNonceReleases += 1;
+      return true;
+    } catch (err) {
+      _sep10Metrics.storeErrors += 1;
+      logger.warn({ err: err?.message }, "sep10 distributed nonce release failed");
+      return false;
+    }
+  }
+}
+
+export function initSep10NonceStore(redisClient, options = {}) {
+  if (!redisClient || redisClient.isOpen === false) {
+    _sep10NonceStore = null;
+    return null;
+  }
+  _sep10NonceStore = new DistributedSep10NonceStore({ redisClient, ...options });
+  return _sep10NonceStore;
+}
+
+export function getSep10NonceStore() {
+  return _sep10NonceStore;
+}
+
+export function _resetSep10NonceStoreForTests() {
+  _sep10NonceStore = null;
+}
+
+export async function claimChallengeNonceAtomic(
+  nonce,
+  expiresAtSec,
+  { nonceStore = _sep10NonceStore } = {},
+) {
+  const local = consumeChallengeNonceWithOwner(nonce, expiresAtSec);
+  if (!local.claimed) {
+    return { claimed: false, ownerToken: null };
+  }
+
+  if (nonceStore && nonceStore.isAvailable()) {
+    const remote = await nonceStore.claim(nonce, expiresAtSec, local.ownerToken);
+    if (!remote.claimed) {
+      releaseChallengeNonce(nonce, local.ownerToken);
+      _sep10Metrics.nonceReplays += 1;
+      return { claimed: false, ownerToken: null };
+    }
+  }
+
+  return { claimed: true, ownerToken: local.ownerToken };
+}
+
+export async function releaseChallengeNonceAtomic(
+  nonce,
+  ownerToken = null,
+  { nonceStore = _sep10NonceStore } = {},
+) {
+  const localReleased = releaseChallengeNonce(nonce, ownerToken);
+  const remoteReleased =
+    nonceStore && ownerToken ? await nonceStore.release(nonce, ownerToken) : false;
+  return localReleased || remoteReleased;
 }
 
 export function _resetNonceCacheForTests() {
@@ -713,7 +878,12 @@ export function generateChallenge(clientAccountId, homeDomain = getHomeDomain())
  * release it if it fails to issue a session token.
  * @returns {{ valid: boolean, nonce?: string, error?: string, code?: string }}
  */
-export function verifyChallenge(challengeXdr, clientAccountId, homeDomain = getHomeDomain()) {
+function verifyChallengeCore(
+  challengeXdr,
+  clientAccountId,
+  homeDomain = getHomeDomain(),
+  { claimNonce = true } = {},
+) {
   // Cached singleton — same instance that signed the challenge.
   let serverKeypair;
   try {
@@ -837,10 +1007,15 @@ export function verifyChallenge(challengeXdr, clientAccountId, homeDomain = getH
       return signatureCheck;
     }
 
+    if (!claimNonce) {
+      return { valid: true, nonce: valueStr, maxTime };
+    }
+
     // Claim the nonce only after every check has passed (#1295). Claiming it
     // earlier let an unsigned or tampered copy of an intercepted challenge
     // "burn" the nonce before the legitimate client submitted it.
-    if (!consumeChallengeNonce(valueStr, maxTime)) {
+    const claim = consumeChallengeNonceWithOwner(valueStr, maxTime);
+    if (!claim.claimed) {
       recordValidationFailure("NONCE_REPLAY");
       return { valid: false, error: "Challenge nonce already used", code: "NONCE_REPLAY" };
     }
@@ -853,6 +1028,36 @@ export function verifyChallenge(challengeXdr, clientAccountId, homeDomain = getH
     logger.warn({ err: err?.message }, "sep10 challenge verification failed unexpectedly");
     return { valid: false, error: "Authentication failed", code: "AUTHENTICATION_FAILED" };
   }
+}
+
+export function verifyChallenge(challengeXdr, clientAccountId, homeDomain = getHomeDomain()) {
+  return verifyChallengeCore(challengeXdr, clientAccountId, homeDomain, { claimNonce: true });
+}
+
+/**
+ * Verify a signed SEP-0010 challenge and claim its nonce atomically across both
+ * the local in-process map and the configured distributed Redis store (#1692).
+ * @returns {Promise<{ valid: boolean, nonce?: string, ownerToken?: string | null, error?: string, code?: string }>}
+ */
+export async function verifyChallengeAtomic(
+  challengeXdr,
+  clientAccountId,
+  homeDomain = getHomeDomain(),
+  { nonceStore = _sep10NonceStore } = {},
+) {
+  const precheck = verifyChallengeCore(challengeXdr, clientAccountId, homeDomain, {
+    claimNonce: false,
+  });
+  if (!precheck.valid) return precheck;
+
+  const claim = await claimChallengeNonceAtomic(precheck.nonce, precheck.maxTime, { nonceStore });
+  if (!claim.claimed) {
+    recordValidationFailure("NONCE_REPLAY");
+    return { valid: false, error: "Challenge nonce already used", code: "NONCE_REPLAY" };
+  }
+
+  _sep10Metrics.challengesVerified += 1;
+  return { valid: true, nonce: precheck.nonce, ownerToken: claim.ownerToken };
 }
 
 /**
@@ -950,7 +1155,19 @@ export async function lookupMerchantByStellarAddress(clientAccount, supabaseClie
     throw new Error("SEP-10 merchant lookup requires a store client");
   }
 
-  return withSep10StoreRecovery(async () => {
+  let clientInFlight = _inFlightMerchantLookups.get(supabaseClient);
+  if (!clientInFlight) {
+    clientInFlight = new Map();
+    _inFlightMerchantLookups.set(supabaseClient, clientInFlight);
+  }
+
+  const existing = clientInFlight.get(accountCheck.account);
+  if (existing) {
+    _sep10Metrics.coalescedMerchantLookups += 1;
+    return existing;
+  }
+
+  const lookupPromise = withSep10StoreRecovery(async () => {
     const response = await supabaseClient
       .from("merchants")
       .select("id, email, business_name, notification_email")
@@ -988,7 +1205,14 @@ export async function lookupMerchantByStellarAddress(clientAccount, supabaseClie
     }
 
     return data ?? null;
-  }, "sep10_merchant_lookup");
+  }, "sep10_merchant_lookup").finally(() => {
+    if (clientInFlight.get(accountCheck.account) === lookupPromise) {
+      clientInFlight.delete(accountCheck.account);
+    }
+  });
+
+  clientInFlight.set(accountCheck.account, lookupPromise);
+  return lookupPromise;
 }
 
 function sanitizeSessionIdentity(merchantId, email) {

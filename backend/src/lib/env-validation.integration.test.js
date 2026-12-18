@@ -1,9 +1,10 @@
 import { spawnSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
+import { getEnvironmentValidationErrors } from "./env-validation.js";
 
 const required = {
   SUPABASE_URL: "https://example.test",
-  SUPABASE_SERVICE_ROLE_KEY: "test-service-key",
+  SUPABASE_SERVICE_ROLE_KEY: "test-service-role-key-long-enough",
   STELLAR_NETWORK: "testnet",
   DATABASE_URL: "postgres://example.test/db",
   REDIS_URL: "redis://example.test",
@@ -37,5 +38,23 @@ describe("environment validation in a fresh process", () => {
     for (const key of ["CREATE_PAYMENT_RATE_LIMIT_MAX", "CREATE_PAYMENT_RATE_LIMIT_WINDOW_MS", "LOG_RETENTION_DAYS", "LOG_PURGE_BATCH_SIZE", "LOG_PURGE_MAX_DURATION_MS"]) {
       expect(validate({ [key]: "-1" }).status).toBe(1);
     }
+  });
+
+  it("rejects unsafe service URL schemes and partially numeric limits", () => {
+    expect(getEnvironmentValidationErrors({
+      ...required,
+      REDIS_URL: "https://cache.example.test",
+      CREATE_PAYMENT_RATE_LIMIT_MAX: "10requests",
+    })).toEqual([
+      "REDIS_URL must use redis or rediss.",
+      "CREATE_PAYMENT_RATE_LIMIT_MAX must be a positive integer.",
+    ]);
+  });
+
+  it("validates concurrent environment snapshots without shared mutable state", async () => {
+    const results = await Promise.all(
+      Array.from({ length: 32 }, () => Promise.resolve(getEnvironmentValidationErrors(required))),
+    );
+    expect(results).toEqual(Array.from({ length: 32 }, () => []));
   });
 });

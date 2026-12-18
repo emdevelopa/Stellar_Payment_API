@@ -1210,3 +1210,18 @@ export const recaptchaVerificationsTotal = new client.Counter({
   labelNames: ["outcome"],
 });
 register.registerMetric(recaptchaVerificationsTotal);
+
+export const environmentValidationTotal = new client.Counter({
+  name: "environment_validation_total",
+  help: "Production environment configuration validation outcomes",
+  labelNames: ["outcome"],
+});
+
+export const environmentValidationDuration = new client.Histogram({
+  name: "environment_validation_duration_seconds",
+  help: "Time spent validating production environment configuration",
+  buckets: [0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1],
+});
+
+register.registerMetric(environmentValidationTotal);
+register.registerMetric(environmentValidationDuration);

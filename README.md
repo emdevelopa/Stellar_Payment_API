@@ -92,6 +92,10 @@ X402_PROVIDER_PUBLIC_KEY=G...YOUR_PROVIDER_ADDRESS
 REDIS_URL=redis://localhost:6379
 ```
 
+At startup, the backend validates required values, HTTPS Supabase URLs, Redis URL schemes, and positive integer limits. Validation results and duration are exposed as `environment_validation_total` and `environment_validation_duration_seconds`; credentials and configuration values are not used as metric labels. This check is intentionally not cached in Redis: it runs once per process before startup, and caching success could allow stale or changed credentials to bypass validation.
+
+When `RECAPTCHA_SECRET_KEY` is configured, the backend accepts string tokens up to 4096 characters, stores only token fingerprints for replay prevention, and verifies responses against Google with a timeout. Provider/network failures fail open and are recorded with low-cardinality metrics; raw tokens and provider payloads are not included in logs or forwarded to request handlers.
+
 ---
 
 ## What's Next

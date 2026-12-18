@@ -31,6 +31,39 @@ import {
 const defaultSep10ChallengeRateLimit = createSep10ChallengeRateLimit();
 const defaultSep10ChallengeIpRateLimit = createSep10ChallengeIpRateLimit();
 const defaultSep10VerifyRateLimit = createSep10VerifyRateLimit();
+const AUTH_LOOKUP_TIMEOUT_MS = Number(process.env.SEP10_AUTH_LOOKUP_TIMEOUT_MS || 5000);
+const AUTH_LOOKUP_FAILURE_LIMIT = 3;
+const AUTH_LOOKUP_COOLDOWN_MS = 15_000;
+let authLookupFailures = 0;
+let authLookupOpenUntil = 0;
+
+async function lookupMerchantWithCircuitBreaker(account) {
+  if (Date.now() < authLookupOpenUntil) {
+    throw new Sep10AuthError(
+      "AUTH_LOOKUP_UNAVAILABLE",
+      "Authentication service temporarily unavailable",
+      503,
+      { retryable: true },
+    );
+  }
+
+  try {
+    const lookup = lookupMerchantByStellarAddress(account, supabase);
+    const merchant = await Promise.race([
+      lookup,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("auth lookup timeout")), AUTH_LOOKUP_TIMEOUT_MS)),
+    ]);
+    authLookupFailures = 0;
+    return merchant;
+  } catch (error) {
+    authLookupFailures += 1;
+    if (authLookupFailures >= AUTH_LOOKUP_FAILURE_LIMIT) {
+      authLookupOpenUntil = Date.now() + AUTH_LOOKUP_COOLDOWN_MS;
+      authLookupFailures = 0;
+    }
+    throw error;
+  }
+}
 
 export default function createAuthRouter({
   sep10ChallengeRateLimit = defaultSep10ChallengeRateLimit,
@@ -210,7 +243,7 @@ export default function createAuthRouter({
         claimedNonce = verification.nonce;
         claimedOwnerToken = verification.ownerToken ?? null;
 
-        const merchant = await lookupMerchantByStellarAddress(clientAccount, supabase);
+        const merchant = await lookupMerchantWithCircuitBreaker(clientAccount);
 
         if (!merchant) {
           await logLoginAttempt({

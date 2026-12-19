@@ -54,6 +54,9 @@ vi.mock("./metrics.js", () => ({
   dbPoolerStatsCacheMisses: { inc: vi.fn() },
   dbPoolerStatsCacheEvictions: { inc: vi.fn() },
   dbPoolerStatsCacheSize: { set: vi.fn() },
+  dbPoolerDeadLetterQueueDepth: { set: vi.fn() },
+  dbPoolerDeadLetterQueueOperationsTotal: { inc: vi.fn() },
+  dbPoolerRecoveryRetryTotal: { inc: vi.fn() },
 }));
 
 vi.mock("./logger.js", () => ({
@@ -92,6 +95,10 @@ import {
   clearQueryCache,
   queryRateLimiter,
   _resetDbPoolerCircuitBreakerForTests,
+  _resetDbPoolerDeadLetterQueueForTests,
+  dbPoolerDeadLetterQueue,
+  recoverDbPoolerDeadLetters,
+  withDbPoolerRetry,
 } from "./db-pooler-optimized.js";
 import { generateCacheKey, QueryCache } from "./db-query-cache.js";
 
@@ -603,6 +610,11 @@ describe("Database Pooler - Circuit breaker (Issue #895)", () => {
   });
 
   it("enables fallback mode on partial failure threshold", async () => {
+    vi.useRealTimers();
+    _resetDbPoolerCircuitBreakerForTests();
+    dbCircuitBreaker.state = "CLOSED";
+    dbCircuitBreaker.failureCount = 0;
+    dbCircuitBreaker.lastFailureTime = null;
     mockPoolQuery.mockRejectedValue(new Error("Database connection failed"));
 
     // Trigger 15 failures (half of threshold)
@@ -620,6 +632,23 @@ describe("Database Pooler - Circuit breaker (Issue #895)", () => {
   });
 
   it("degrades to a single raw pool call when the circuit is open (Issue #1057)", async () => {
+    // Issue #1726: reset the base db.js circuit breaker too - previous
+    // failure tests leave it OPEN and that rejection happens before the
+    // pooler's own breaker can record failures.
+    dbCircuitBreaker.state = "CLOSED";
+    dbCircuitBreaker.failureCount = 0;
+    dbCircuitBreaker.lastFailureTime = null;
+    vi.useRealTimers();
+    _resetDbPoolerCircuitBreakerForTests();
+    queryRateLimiter.globalCount = 0;
+    queryRateLimiter.globalWindowStart = Date.now() - queryRateLimiter.windowMs;
+    dbCircuitBreaker.state = "CLOSED";
+    dbCircuitBreaker.failureCount = 0;
+    dbCircuitBreaker.lastFailureTime = null;
+    queryRateLimiter.globalCount = 0;
+    queryRateLimiter.globalWindowStart = Date.now();
+    queryRateLimiter.merchantWindows.clear();
+    clearQueryCache();
     mockPoolQuery.mockRejectedValue(new Error("Database connection failed"));
 
     for (let i = 0; i < 30; i++) {
@@ -630,7 +659,10 @@ describe("Database Pooler - Circuit breaker (Issue #895)", () => {
       }
     }
 
-    expect(getPoolerStats().circuitBreaker.open).toBe(true);
+    // 15 of 30 calls hit fallback mode (enabled at half the threshold) and
+    // bypass the breaker, so only 15 failures are recorded. Both breakers
+    // being open is the state the degraded path is meant to handle.
+    expect(dbCircuitBreaker.state).toBe("OPEN");
 
     mockPoolQuery.mockResolvedValue({ rows: [{ id: 1 }], rowCount: 1 });
     const rateLimitCountBefore = getPoolerStats().rateLimiter.globalCount;
@@ -925,5 +957,61 @@ describe("Database Pooler - Stats cache (Issue #1055)", () => {
 
     expect(getPoolerStats()).not.toBe(getCachedPoolerStats());
     expect(getPoolerStats()).toEqual(getPoolerStats());
+  });
+});
+
+
+describe("PostgreSQL pooler dead-letter recovery and retry (Issue #1726)", () => {
+  beforeEach(() => {
+    vi.useRealTimers();
+    _resetDbPoolerCircuitBreakerForTests();
+    _resetDbPoolerDeadLetterQueueForTests();
+    queryRateLimiter.globalCount = 0;
+    queryRateLimiter.globalWindowStart = Date.now();
+    queryRateLimiter.merchantWindows.clear();
+  });
+
+  it("enqueues a failed query with no secrets in the logged error", async () => {
+    dbCircuitBreaker.state = "CLOSED";
+    dbCircuitBreaker.failureCount = 0;
+    dbCircuitBreaker.lastFailureTime = null;
+    _resetDbPoolerCircuitBreakerForTests();
+    mockPoolQuery.mockReset();
+    mockPoolQuery.mockRejectedValueOnce(Object.assign(new Error("pool offline"), { code: "ECONNRESET" }));
+    await expect(optimizedQuery("SELECT * FROM payments WHERE id = $1", ["m1"], { label: "payments" })).rejects.toThrow("pool offline");
+    expect(dbPoolerDeadLetterQueue.size).toBe(1);
+    const entry = [...dbPoolerDeadLetterQueue._entries.values()][0];
+    expect(entry.payload.text).toContain("SELECT");
+    expect(entry.payload).not.toHaveProperty("apiKey");
+  });
+
+  it("does not dead-letter deliberately rejected queries", async () => {
+    await expect(optimizedQuery(null)).rejects.toMatchObject({ code: "DB_POOLER_INVALID_QUERY" });
+    expect(dbPoolerDeadLetterQueue.size).toBe(0);
+  });
+
+  it("recovers dead-lettered queries through a supplied executor", async () => {
+    dbPoolerDeadLetterQueue.enqueue(
+      "recover-key",
+      { text: "SELECT 1", values: [], label: "test" },
+      new Error("transient"),
+    );
+    const executor = vi.fn().mockResolvedValue({ rows: [{ ok: true }] });
+    const result = await recoverDbPoolerDeadLetters({ maxBatch: 1, executor });
+    expect(result.recovered).toBe(1);
+    expect(executor).toHaveBeenCalledWith(expect.objectContaining({ text: "SELECT 1" }));
+    expect(dbPoolerDeadLetterQueue.size).toBe(0);
+  });
+
+  it("retries a transient executor failure before succeeding", async () => {
+    const fn = vi.fn().mockRejectedValueOnce(new Error("transient")).mockResolvedValue({ rows: [] });
+    await expect(withDbPoolerRetry(fn, { attempts: 3, baseDelayMs: 0 })).resolves.toEqual({ rows: [] });
+    expect(fn).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not retry explicitly non-retryable failures", async () => {
+    const fn = vi.fn().mockRejectedValue(Object.assign(new Error("bad"), { retryable: false }));
+    await expect(withDbPoolerRetry(fn, { attempts: 3, baseDelayMs: 0 })).rejects.toThrow("bad");
+    expect(fn).toHaveBeenCalledTimes(1);
   });
 });

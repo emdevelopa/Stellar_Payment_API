@@ -4,6 +4,13 @@ import {
   getCachedDashboardMetrics,
   setCachedDashboardMetrics,
   readThroughDashboardCache,
+  recoverDashboardMetricsCache,
+  sanitizeDashboardMetricsPayload,
+  validateDashboardCacheKey,
+  validateDashboardEndpoint,
+  validateMerchantId,
+  dashboardMetricsCacheDeadLetterQueue,
+  _resetDashboardMetricsCacheForTests,
   DASHBOARD_METRICS_CACHE_TTL_SECONDS,
 } from "./dashboard-metrics-cache.js";
 import { dashboardMetricsCacheHitTotal, dashboardMetricsCacheMissTotal } from "./metrics.js";
@@ -94,27 +101,35 @@ describe("getCachedDashboardMetrics / setCachedDashboardMetrics", () => {
     );
   });
 
-  it("swallows a SET error without throwing", async () => {
+  it("returns false and enqueues on SET failure by default", async () => {
+    _resetDashboardMetricsCacheForTests();
     const client = { set: vi.fn().mockRejectedValue(new Error("connection reset")) };
 
+    const ok = await setCachedDashboardMetrics(client, "dashboard:summary:m1", { ok: true }, { endpoint: "summary", merchantId: "m1" });
+    expect(ok).toBe(false);
+    expect(dashboardMetricsCacheDeadLetterQueue.size).toBe(1);
+  });
+
+  it("can throw on SET failure when requested", async () => {
+    _resetDashboardMetricsCacheForTests();
+    const client = { set: vi.fn().mockRejectedValue(new Error("connection reset")) };
     await expect(
-      setCachedDashboardMetrics(client, "dashboard:summary:m1", { ok: true }),
-    ).resolves.toBeUndefined();
+      setCachedDashboardMetrics(client, "dashboard:summary:m1", { ok: true }, { endpoint: "summary", merchantId: "m1", throwOnError: true, enqueueOnFailure: false }),
+    ).rejects.toThrow("connection reset");
   });
 });
 
 describe("readThroughDashboardCache", () => {
-  it("coalesces concurrent misses and permits a retry after a failed load", async () => {
+  it("coalesces concurrent misses and retries a transient loader error", async () => {
     const client = createFakeRedisClient();
     const loader = vi.fn().mockRejectedValueOnce(new Error("db down")).mockResolvedValue({ total: 5 });
-    const first = await Promise.allSettled([
-      readThroughDashboardCache(client, "summary", "key", loader),
-      readThroughDashboardCache(client, "summary", "key", loader),
+    const results = await Promise.allSettled([
+      readThroughDashboardCache(client, "summary", "dashboard:summary:m1", loader),
+      readThroughDashboardCache(client, "summary", "dashboard:summary:m1", loader),
     ]);
-    expect(first.map((result) => result.status)).toEqual(["rejected", "rejected"]);
-    expect(loader).toHaveBeenCalledTimes(1);
-    await expect(readThroughDashboardCache(client, "summary", "key", loader)).resolves.toEqual({ total: 5 });
+    expect(results.map((result) => result.status)).toEqual(["fulfilled", "fulfilled"]);
     expect(loader).toHaveBeenCalledTimes(2);
+    expect(client.store.get("dashboard:summary:m1")).toBe(JSON.stringify({ total: 5 }));
   });
   it("calls the loader and caches its result on a miss", async () => {
     const client = createFakeRedisClient();
@@ -146,5 +161,85 @@ describe("readThroughDashboardCache", () => {
       readThroughDashboardCache(client, "summary", "dashboard:summary:m1", loader),
     ).rejects.toThrow("db down");
     expect(client.store.has("dashboard:summary:m1")).toBe(false);
+  });
+});
+
+
+describe("dashboard metrics cache input validation and sanitization", () => {
+  beforeEach(() => {
+    _resetDashboardMetricsCacheForTests();
+  });
+
+  it("rejects malformed endpoints, merchants and keys", () => {
+    expect(() => validateDashboardEndpoint("")).toThrow("endpoint");
+    expect(() => validateDashboardEndpoint("summary bad")).toThrow("unsupported characters");
+    expect(() => validateMerchantId("")).toThrow("merchantId");
+    expect(() => validateMerchantId("a".repeat(129))).toThrow("merchantId");
+    expect(() => validateDashboardCacheKey("not-dashboard", { endpoint: "summary" })).toThrow("key");
+  });
+
+  it("normalizes control characters and strips prototype-pollution keys", () => {
+    expect(validateDashboardEndpoint(" summ\x00ary ")).toBe("summary");
+    const cleaned = sanitizeDashboardMetricsPayload({ total: 1, __proto__: { polluted: true }, note: "x\u0000y" });
+    expect(cleaned).toEqual({ total: 1, note: "xy" });
+    expect(Object.keys(cleaned)).not.toContain("__proto__");
+  });
+
+  it("rejects oversized payloads and circular references", () => {
+    expect(() => sanitizeDashboardMetricsPayload({ data: "a".repeat(9000) })).toThrow("8192");
+    const circular = {};
+    circular.self = circular;
+    expect(() => sanitizeDashboardMetricsPayload(circular)).toThrow("circular");
+  });
+
+  it("returns null on invalid get input instead of touching redis", async () => {
+    const client = { get: vi.fn() };
+    await expect(getCachedDashboardMetrics(client, "", "bad")).resolves.toBeNull();
+    expect(client.get).not.toHaveBeenCalled();
+  });
+
+  it("treats poisoned JSON in Redis as a miss", async () => {
+    const client = createFakeRedisClient();
+    client.store.set("dashboard:summary:m1", "{not-json");
+    await expect(getCachedDashboardMetrics(client, "summary", "dashboard:summary:m1")).resolves.toBeNull();
+  });
+
+  it("uses a validated key for build", () => {
+    expect(dashboardMetricsCacheKey("summary", "m1", "7D")).toBe("dashboard:summary:m1:7D");
+  });
+});
+
+describe("dashboard metrics cache dead-letter recovery", () => {
+  beforeEach(() => {
+    _resetDashboardMetricsCacheForTests();
+  });
+
+  it("enqueues a failed cache set and recovers it on a later call", async () => {
+    const client = createFakeRedisClient();
+    const failing = { set: vi.fn().mockRejectedValue(new Error("redis down")) };
+    const key = "dashboard:summary:m1";
+    await setCachedDashboardMetrics(failing, key, { total: 1 }, { endpoint: "summary", merchantId: "m1" });
+    expect(dashboardMetricsCacheDeadLetterQueue.size).toBe(1);
+
+    const result = await recoverDashboardMetricsCache(client, { maxBatch: 1 });
+    expect(result.recovered).toBe(1);
+    expect(dashboardMetricsCacheDeadLetterQueue.size).toBe(0);
+    expect(client.store.get(key)).toBe(JSON.stringify({ total: 1 }));
+  });
+
+  it("isolates poison dead-letter entries", async () => {
+    const client = createFakeRedisClient();
+    dashboardMetricsCacheDeadLetterQueue.enqueue("bad-key", {}, new Error("bad"));
+    const result = await recoverDashboardMetricsCache(client, { maxBatch: 1 });
+    expect(result.exhausted).toBe(1);
+  });
+
+  it("skips re-entrant recovery", async () => {
+    const client = createFakeRedisClient();
+    dashboardMetricsCacheDeadLetterQueue.enqueue("dashboard:summary:m1", { key: "dashboard:summary:m1", data: { ok: true } }, new Error("x"));
+    dashboardMetricsCacheDeadLetterQueue._recovering = true;
+    const result = await recoverDashboardMetricsCache(client, { maxBatch: 1 });
+    expect(result.skipped).toBe(true);
+    dashboardMetricsCacheDeadLetterQueue._recovering = false;
   });
 });

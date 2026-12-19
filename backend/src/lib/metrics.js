@@ -263,6 +263,8 @@ export const pathPaymentQuoteRateLimitCacheOperationsTotal = new client.Counter(
   name: "path_payment_quote_rate_limit_cache_operations_total",
   help: "Total path payment quote rate-limit cache operations by action and result",
   labelNames: ["action", "result"],
+});
+
 export const rateLimitStoreOperationsTotal = new client.Counter({
   name: "rate_limit_store_operations_total",
   help: "Total rate-limit store operations by limiter, operation and result",
@@ -421,6 +423,22 @@ export const dbPoolerStatsCacheEvictions = new client.Counter({
 export const dbPoolerStatsCacheSize = new client.Gauge({
   name: "db_pooler_stats_cache_size",
   help: "Current number of entries held in the database pooler stats cache",
+});
+
+export const dbPoolerDeadLetterQueueDepth = new client.Gauge({
+  name: "db_pooler_dead_letter_queue_depth",
+  help: "Current number of failed pooler operations awaiting recovery",
+});
+
+export const dbPoolerDeadLetterQueueOperationsTotal = new client.Counter({
+  name: "db_pooler_dead_letter_queue_operations_total",
+  help: "Dead-letter queue operations by action and status",
+  labelNames: ["action", "status"],
+});
+
+export const dbPoolerRecoveryRetryTotal = new client.Counter({
+  name: "db_pooler_recovery_retry_total",
+  help: "Total retry attempts made by the pooler recovery queue",
 });
 
 /**
@@ -1132,6 +1150,9 @@ register.registerMetric(dbPoolerStatsCacheHits);
 register.registerMetric(dbPoolerStatsCacheMisses);
 register.registerMetric(dbPoolerStatsCacheEvictions);
 register.registerMetric(dbPoolerStatsCacheSize);
+register.registerMetric(dbPoolerDeadLetterQueueDepth);
+register.registerMetric(dbPoolerDeadLetterQueueOperationsTotal);
+register.registerMetric(dbPoolerRecoveryRetryTotal);
 register.registerMetric(assetIssuerVerificationsTotal);
 register.registerMetric(assetIssuerVerificationDuration);
 register.registerMetric(assetIssuerCacheOperationsTotal);

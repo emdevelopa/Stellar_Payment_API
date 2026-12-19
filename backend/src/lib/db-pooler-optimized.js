@@ -18,6 +18,12 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { pool, queryWithRetry, isRetryablePoolError, getPoolStats } from "./db.js";
 import { queryCache, generateCacheKey, cachedQuery, invalidateTableCache } from "./db-query-cache.js";
 import { logger } from "./logger.js";
+import { RecoveryQueue } from "./recovery-queue.js";
+import {
+  dbPoolerDeadLetterQueueDepth,
+  dbPoolerDeadLetterQueueOperationsTotal,
+  dbPoolerRecoveryRetryTotal,
+} from "./metrics.js";
 import {
   dbPoolerRateLimitExceeded,
   dbPoolerQueryTotal,
@@ -68,6 +74,67 @@ const STATS_CACHE_TTL_MS = Number.parseInt(
   10,
 );
 const STATS_CACHE_MAX_ENTRIES = 4;
+
+// ── Dead-Letter Queue Recovery (Issue #1726) ──────────────────────────────────
+
+export const dbPoolerDeadLetterQueue = new RecoveryQueue({
+  name: "db-pooler",
+  maxCapacity: 500,
+  maxAttempts: 5,
+  baseDelayMs: 0,
+  maxDelayMs: 30_000,
+  logger,
+  metrics: {
+    onDepth: (depth) => dbPoolerDeadLetterQueueDepth.set(depth),
+    onOperation: (action, status) => dbPoolerDeadLetterQueueOperationsTotal.inc({ action, status }),
+  },
+});
+
+export function _resetDbPoolerDeadLetterQueueForTests() {
+  dbPoolerDeadLetterQueue.clear();
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export async function withDbPoolerRetry(fn, { attempts = 3, baseDelayMs = 25, maxDelayMs = 200 } = {}) {
+  let lastErr;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      return await fn(attempt);
+    } catch (err) {
+      lastErr = err;
+      if (err?.retryable === false || attempt >= attempts) break;
+      dbPoolerRecoveryRetryTotal.inc();
+      const delay = Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1));
+      if (delay > 0) await sleep(delay);
+    }
+  }
+  throw lastErr;
+}
+
+/**
+ * Replay dead-lettered pooler queries with full validation and signature
+ * verification. Validation/rate-limit/signature failures are not retried.
+ */
+export async function recoverDbPoolerDeadLetters({ maxBatch = 10, executor } = {}) {
+  const run = executor || ((entry) => pool.query(entry.payload.text, entry.payload.values));
+  return dbPoolerDeadLetterQueue.recover(async (entry) => {
+    const payload = entry.payload || {};
+    if (typeof payload.text !== "string" || !Array.isArray(payload.values)) {
+      const err = new Error("Dead-letter entry has an invalid query payload");
+      err.retryable = false;
+      throw err;
+    }
+    if (payload.signature && !verifyQuerySignature(payload.text, payload.values, payload.signature)) {
+      const err = new Error("Dead-letter entry failed signature verification");
+      err.retryable = false;
+      throw err;
+    }
+    await withDbPoolerRetry(() => run(payload));
+  }, { maxBatch });
+}
 
 // ── Query Rate Limiting (Issue #758) ───────────────────────────────────────────
 
@@ -554,6 +621,16 @@ export async function optimizedQuery(
     dbPoolerQueryTotal.inc({ label, status: "error" });
     observeDuration("error");
     _recordDbPoolerCircuitBreakerFailure(now);
+
+    // Deliberate validation/rate-limit/signature rejections must not be
+    // dead-lettered: replaying them would bypass the protections.
+    if (!err?.code || !String(err.code).startsWith("DB_POOLER_")) {
+      dbPoolerDeadLetterQueue.enqueue(
+        `${label}:${createHash("sha256").update(text).update(JSON.stringify(values)).digest("hex").slice(0, 16)}`,
+        { text, values, label, merchantId, signature },
+        err,
+      );
+    }
 
     // Error recovery #895: Enable fallback mode on repeated failures
     if (_dbPoolerCircuitBreakerFailures >= DB_POOLER_CIRCUIT_BREAKER_THRESHOLD / 2) {
